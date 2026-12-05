@@ -1,0 +1,5 @@
+should i use job_steps for breakable tasts on each jobs or use different type of aproach on table designs 
+
+Reusable Queues & Physical Resources
+Instead of separate tables for workstations, workshop_bays, and vehicle_bay_sessions, unify physical/operational capacity into Resources.
+

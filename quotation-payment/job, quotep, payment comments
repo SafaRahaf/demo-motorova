@@ -7,15 +7,15 @@ need generate new invoice based on invoice overview create button
 actual invoice generate button na click korle hobe na  
 main unvoice unchangable
 100 tk diye dile jodi invoice create na hoye thake then  
-jotobar invoice create hole ager ta delete hoye jabe
+jotobar invoice create hobe ager ta void hoye jabe
 invoice & receipt 
 
-ekta garage er 40 ta service ache jeta list show korbe okhan theke list e na pele custom add korbe
-tex info service er shathe show kora lagbe and service er upr or depending oin each stuffs tex ucha nama hote pare er jonno tex set korar o system lagbe
+ekta garage er 40 ta service ache jeta list show korbe oikhan theke list e na pele custom add korbe
+tex info service er shathe show kora lagbe and service er upr or depending on each stuffs tax ucha nama hote pare er jonno tax set korar o system lagbe
 line item add 
 
 bill group
-quote create er age job cteate hobe 
+quote create er age job cteate korbe
 
 payment types like proforma and dipoit etc add on ui as well
 
@@ -48,3 +48,13 @@ download invoice button needed with invoice download design and functionality on
 combine invoice with payment alda button oita active hoye jabe jokhon payment hobe 
 each payment er por invoice er shathe lagano receeipt show korbe emonvabe jate bujha jay eta invoice er ongsho na
 combined with payment er button click korle nicher payment ta show korbe under invoice jeta ekhon show kortese
+
+
+so the process is first i create quote and generate invoice then customer can pay all at once or multiple times 
+so depending on that the the receipt creates
+
+and if there are multiple quote created for one user the job like one was created later defined there another work needed then another quote created the old one which was like half created or full created depending on that we can create new quote and once accepted as invoice the old remaining one and new one will create a whole new full invoice and the old once are gonna become voided
+and there will be a button for seperate them as well for seperate invoices for seperate quotes through generate invoice for new work which will create seperate invoice for new works like i i ware created multiple new quotes it will create multiple invoices seperately by clicking "generate invoice for new work"
+
+i can conbine all live invoices to for void invoice to store or create combined invoice (even after payment done) 
+can create combined receipt as well  
