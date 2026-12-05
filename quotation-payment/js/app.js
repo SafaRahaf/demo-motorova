@@ -16,8 +16,29 @@
     taxById,
     taxRateLabel,
     docTotals,
+    activeDiscounts,
+    discountById,
+    discountLabel,
+    discountReasonLabel,
+    previewPaymentDiscount,
+    cashbackBalance,
+    cashbackSummary,
+    cashbackLedgerFor,
   } = St;
   const Views = global.Views;
+
+  const esc = (s) =>
+    String(s === undefined || s === null ? "" : s).replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[c],
+    );
 
   /*
      Wrap a rendered document in a minimal, self-contained HTML page.
@@ -211,6 +232,453 @@
         onSubmit: (fd) => {
           actions.addCondition(id, fd.get("text"));
         },
+      });
+    },
+
+    /* ---------- discounts ---------- */
+    applyQuoteDiscountModal: (quoteId) => {
+      const q = sel.quote(quoteId);
+      if (!q) return;
+      const t = Store.quoteTotals(q);
+      const existing = (q.discounts || [])
+        .filter((d) => d.status !== "REJECTED")
+        .map((d) => d.code);
+      const rules = activeDiscounts()
+        .filter((d) => d.level === "DOCUMENT")
+        .filter((d) => existing.indexOf(d.code) === -1);
+      if (!rules.length) {
+        toast(
+          "No document discount available. Add one under Discounts, or remove the existing one first.",
+          "warn",
+        );
+        return;
+      }
+      openModal({
+        title: "Apply a discount",
+        subtitle: `Quote ${esc(q.no)} · subtotal ${money(t.subtotal)} · tax is recalculated after the discount.`,
+        body: `
+          <div class="field">
+            <label>Discount</label>
+            <select name="ruleId" data-quote-discount required>
+              ${rules
+                .map(
+                  (d) =>
+                    `<option value="${d.id}">${esc(d.code)} · ${esc(discountLabel(d))} · ${esc(discountReasonLabel(d.reason))}${d.requiresApproval ? " · needs approval" : ""}</option>`,
+                )
+                .join("")}
+            </select>
+            <div class="field__hint">An approval-gated discount can be applied, but it stays pending and does not change the total until it is approved.</div>
+          </div>
+          <div class="field">
+            <label>Reason / note</label>
+            <textarea name="note" placeholder="e.g. Goodwill after the customer reported a squeal."></textarea>
+          </div>
+          <div class="banner banner--info" style="margin:0">
+            <span class="banner__icon">&#37;</span>
+            <div data-quote-discount-preview></div>
+          </div>`,
+        submitLabel: "Apply discount",
+        onSubmit: (fd) =>
+          actions.applyQuoteDiscount(
+            quoteId,
+            fd.get("ruleId"),
+            fd.get("note"),
+          ),
+      });
+      const form = document.getElementById("modalForm");
+      const select = form && form.querySelector("[data-quote-discount]");
+      const preview = form && form.querySelector("[data-quote-discount-preview]");
+      if (select && preview) {
+        const update = () => {
+          const rule = discountById(select.value);
+          if (!rule) {
+            preview.textContent = "";
+            return;
+          }
+          const amount = St.discountValue(rule, t.taxableSubtotal);
+          preview.innerHTML = `<b>${esc(rule.code)}</b> takes <b>${money(amount)}</b> off the discounted subtotal ${money(t.taxableSubtotal)}. Percent tax is recalculated on ${money(Math.max(0, t.taxableSubtotal - amount))}.`;
+        };
+        select.addEventListener("change", update);
+        update();
+      }
+    },
+
+    applyLineDiscountModal: (quoteId, el) => {
+      const q = sel.quote(quoteId);
+      const item = q && q.items.find((i) => i.id === el.dataset.item);
+      if (!q || !item) return;
+      const rules = activeDiscounts().filter((d) => d.level === "LINE");
+      if (!rules.length) {
+        toast("No line discounts are configured. Add one under Discounts.", "warn");
+        return;
+      }
+      const gross = Math.round(item.qty * item.unitPrice);
+      openModal({
+        title: "Line discount",
+        subtitle: `${esc(item.description)} · ${money(gross)}${item.discount ? " · applying a new rule replaces the current line discount" : ""}`,
+        body: `
+          <div class="field">
+            <label>Discount</label>
+            <select name="ruleId" required>
+              ${rules
+                .map(
+                  (d) =>
+                    `<option value="${d.id}" ${item.discount && item.discount.ruleId === d.id ? "selected" : ""}>${esc(d.code)} · ${esc(discountLabel(d))} · ${esc(discountReasonLabel(d.reason))}</option>`,
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label>New unit price (price-match rule only)</label>
+            <input name="newPrice" type="number" step="0.01" min="0" value="${(item.unitPrice / 100).toFixed(2)}">
+            <div class="field__hint">For a price-match rule, enter the lower unit price. It is stored as a discount snapshot, not a silent edit to the list price.</div>
+          </div>
+          <div class="field">
+            <label>Reason / note</label>
+            <textarea name="note" placeholder="e.g. Matched the tyre price the customer found locally.">${item.discount ? esc(item.discount.note || "") : ""}</textarea>
+          </div>`,
+        submitLabel: "Apply line discount",
+        onSubmit: (fd) =>
+          actions.applyLineDiscount(
+            quoteId,
+            item.id,
+            fd.get("ruleId"),
+            fd.get("note"),
+            fd.get("newPrice"),
+          ),
+      });
+    },
+
+    applyInvoiceDiscountModal: (invoiceId) => {
+      const inv = sel.invoice(invoiceId);
+      if (!inv) return;
+      const t = docTotals(inv.lines, inv.discounts);
+      const existing = (inv.discounts || [])
+        .filter((d) => d.status !== "REJECTED")
+        .map((d) => d.code);
+      const rules = activeDiscounts()
+        .filter((d) => d.level === "DOCUMENT" && !d.requiresApproval)
+        .filter((d) => existing.indexOf(d.code) === -1);
+      if (!rules.length) {
+        toast(
+          "No document discount can be applied to this invoice. Approval-gated rules must be applied on the quote before invoicing.",
+          "warn",
+        );
+        return;
+      }
+      openModal({
+        title: "Apply invoice discount",
+        subtitle: `${esc(inv.no)} · subtotal ${money(t.subtotal)} · balance ${money(inv.balance)}. The invoice will be voided and replaced; earlier payments are carried forward.`,
+        body: `
+          <div class="field">
+            <label>Discount</label>
+            <select name="ruleId" required>
+              ${rules
+                .map(
+                  (d) =>
+                    `<option value="${d.id}">${esc(d.code)} · ${esc(discountLabel(d))} · ${esc(discountReasonLabel(d.reason))}</option>`,
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label>Reason / note</label>
+            <textarea name="note" placeholder="e.g. Goodwill agreed before payment."></textarea>
+          </div>
+          <div class="banner banner--warn" style="margin:0">
+            <span class="banner__icon">&#9888;</span>
+            <div>The current invoice is voided, a new invoice number is issued, and the change is written to the audit trail. Nothing is deleted.</div>
+          </div>`,
+        submitLabel: "Apply &amp; reissue",
+        danger: true,
+        onSubmit: (fd) =>
+          actions.applyInvoiceDiscount(
+            invoiceId,
+            fd.get("ruleId"),
+            fd.get("note"),
+          ),
+      });
+    },
+
+    discountRuleModal: (ruleId) => {
+      const d = ruleId ? discountById(ruleId) : null;
+      if (ruleId && !d) return;
+      const methods = ["CASH", "BKASH", "CARD", "BANK_TRANSFER", "ONLINE"];
+      const level = d ? d.level : "DOCUMENT";
+      const type = d ? d.type : "PERCENT";
+      const reason = d ? d.reason : "PROMOTION";
+      openModal({
+        title: d ? `Edit ${d.code}` : "New discount",
+        subtitle: d
+          ? "Saving creates a new version. Documents already issued keep the old rule snapshot."
+          : "One rule, three possible levels: a line, a whole document, or the payment step.",
+        body: `
+          <div class="field">
+            <label>Code</label>
+            <input name="code" value="${d ? esc(d.code) : ""}" ${d ? "disabled" : ""} placeholder="e.g. CASH-10" required>
+            ${d ? '<div class="field__hint">The code is the stable identity; editing a rule keeps it and versions the definition.</div>' : ""}
+          </div>
+          <div class="field">
+            <label>Name</label>
+            <input name="name" value="${d ? esc(d.name) : ""}" placeholder="e.g. Cash settlement discount" required>
+          </div>
+          <div class="field">
+            <label>Level</label>
+            <select name="level">
+              <option value="LINE" ${level === "LINE" ? "selected" : ""}>Line — one quote line</option>
+              <option value="DOCUMENT" ${level === "DOCUMENT" ? "selected" : ""}>Document — whole quote or invoice</option>
+              <option value="PAYMENT" ${level === "PAYMENT" ? "selected" : ""}>Payment — chosen when money is taken</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Type</label>
+            <select name="type">
+              <option value="PERCENT" ${type === "PERCENT" ? "selected" : ""}>Percent of subtotal</option>
+              <option value="FIXED" ${type === "FIXED" ? "selected" : ""}>Fixed amount</option>
+              <option value="PRICE_OVERRIDE" ${type === "PRICE_OVERRIDE" ? "selected" : ""}>Price override (line only)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Value</label>
+            <input name="value" type="number" step="0.01" min="0" value="${d ? (d.value / 100).toFixed(2) : "10.00"}" required>
+            <div class="field__hint">Percent: 10 = 10.00%. Fixed: 25 = ${money(2500)}. Price override: value is the new unit price entered when applied.</div>
+          </div>
+          <div class="field">
+            <label>Reason</label>
+            <select name="reason">
+              ${["NEGOTIATION", "CASH_SETTLEMENT", "GOODWILL", "PROMOTION", "LOYALTY", "OTHER"]
+                .map(
+                  (r) =>
+                    `<option value="${r}" ${reason === r ? "selected" : ""}>${esc(discountReasonLabel(r))}</option>`,
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label>Payment methods (payment rules only)</label>
+            <div class="row">
+              ${methods
+                .map(
+                  (m) =>
+                    `<label class="checkline"><input type="checkbox" name="methods" value="${m}" ${d && (d.methods || []).indexOf(m) !== -1 ? "checked" : ""}><span>${esc(m.replace(/_/g, " ").toLowerCase())}</span></label>`,
+                )
+                .join("")}
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Minimum subtotal</label>
+              <input name="minSubtotal" type="number" step="0.01" min="0" value="${d && d.minSubtotal ? (d.minSubtotal / 100).toFixed(2) : "0.00"}">
+            </div>
+            <div class="field">
+              <label>Cap (0 = none)</label>
+              <input name="cap" type="number" step="0.01" min="0" value="${d && d.cap ? (d.cap / 100).toFixed(2) : "0.00"}">
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Expires on</label>
+              <input name="expiresAt" type="date" value="${d && d.expiresAt ? d.expiresAt.slice(0, 10) : ""}">
+            </div>
+            <div class="field">
+              <label>Max uses (0 = unlimited)</label>
+              <input name="maxUses" type="number" min="0" value="${d ? d.maxUses || 0 : 0}">
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Priority</label>
+              <input name="priority" type="number" value="${d ? d.priority || 100 : 100}">
+            </div>
+            <div class="field">
+              <label>Approval threshold</label>
+              <input name="approvalThreshold" type="number" step="0.01" min="0" value="${d && d.approvalThreshold ? (d.approvalThreshold / 100).toFixed(2) : "0.00"}">
+              <div class="field__hint">A discount at or above this amount is held pending; 0 means only the approval flag matters.</div>
+            </div>
+          </div>
+          <label class="checkline"><input type="checkbox" name="stackable" ${!d || d.stackable !== false ? "checked" : ""}><span>Can be combined with other discounts</span></label>
+          <label class="checkline"><input type="checkbox" name="requiresApproval" ${d && d.requiresApproval ? "checked" : ""}><span>Needs approval before it affects a total</span></label>`,
+        submitLabel: d ? "Save as new version" : "Create discount",
+        onSubmit: (fd) =>
+          actions.saveDiscount({
+            id: d ? d.id : null,
+            code: d ? d.code : fd.get("code"),
+            name: fd.get("name"),
+            level: fd.get("level"),
+            type: fd.get("type"),
+            value: fd.get("value"),
+            reason: fd.get("reason"),
+            methods: fd.getAll("methods"),
+            minSubtotal: fd.get("minSubtotal"),
+            cap: fd.get("cap"),
+            expiresAt: fd.get("expiresAt"),
+            maxUses: fd.get("maxUses"),
+            priority: fd.get("priority"),
+            stackable: fd.get("stackable") === "on",
+            requiresApproval: fd.get("requiresApproval") === "on",
+            approvalThreshold: fd.get("approvalThreshold"),
+          }),
+      });
+    },
+
+    discountApprove: (quoteId, el) =>
+      actions.approveQuoteDiscount(quoteId, el.dataset.discount, true),
+    discountReject: (quoteId, el) =>
+      actions.approveQuoteDiscount(quoteId, el.dataset.discount, false),
+    removeQuoteDiscount: (quoteId, el) =>
+      actions.removeQuoteDiscount(quoteId, el.dataset.discount),
+    removeLineDiscount: (quoteId, el) =>
+      actions.removeLineDiscount(quoteId, el.dataset.item),
+    discountDeactivate: (id) => {
+      const d = discountById(id);
+      if (!d) return;
+      actions.deactivateDiscount(id);
+    },
+
+    /* ---------- cashback ---------- */
+    cashbackRuleModal: (ruleId) => {
+      const r = ruleId ? S.cashbackRules.find((x) => x.id === ruleId) : null;
+      if (ruleId && !r) return;
+      const methods = ["CASH", "BKASH", "CARD", "BANK_TRANSFER", "ONLINE"];
+      openModal({
+        title: r ? `Edit ${esc(r.name)}` : "New cashback campaign",
+        subtitle: r
+          ? "Existing wallet entries keep their original rate and expiry. New payments use the new settings."
+          : "Earn a percentage of successful payments. Leave method boxes empty to earn on every method.",
+        body: `
+          <div class="field">
+            <label>Campaign name</label>
+            <input name="name" value="${r ? esc(r.name) : ""}" placeholder="e.g. Dana loyalty 5%" required>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Rate (%)</label>
+              <input name="rate" type="number" step="0.01" min="0.01" max="100" value="${r ? (r.rate / 100).toFixed(2) : "2.00"}" required>
+              <div class="field__hint">Earned on the amount actually paid, after any settlement discount.</div>
+            </div>
+            <div class="field">
+              <label>Priority</label>
+              <input name="priority" type="number" value="${r ? r.priority || 100 : 100}">
+            </div>
+          </div>
+          <div class="field">
+            <label>Earn on methods</label>
+            <div class="row">
+              ${methods
+                .map(
+                  (m) =>
+                    `<label class="checkline"><input type="checkbox" name="methods" value="${m}" ${r && (r.methods || []).indexOf(m) !== -1 ? "checked" : ""}><span>${esc(m.replace(/_/g, " ").toLowerCase())}</span></label>`,
+                )
+                .join("")}
+            </div>
+            <div class="field__hint">No boxes checked = every method. Cashback is never earned on a cashback redemption.</div>
+          </div>
+          <div class="field">
+            <label>Customer email (blank = all customers)</label>
+            <input name="customerEmail" type="email" value="${r && r.customerEmail ? esc(r.customerEmail) : ""}" placeholder="dana.whitfield@example.com">
+            <div class="field__hint">Set an email to run a campaign for one customer; leave blank for everyone.</div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Earned cashback expires after (months, 0 = never)</label>
+              <input name="earnExpiryMonths" type="number" min="0" value="${r ? r.earnExpiryMonths || 0 : 0}">
+            </div>
+            <div class="field">
+              <label>Max earn per payment (0 = none)</label>
+              <input name="maxEarnPerPayment" type="number" step="0.01" min="0" value="${r && r.maxEarnPerPayment ? (r.maxEarnPerPayment / 100).toFixed(2) : "0.00"}">
+            </div>
+          </div>
+          <div class="field">
+            <label>Campaign ends on (optional)</label>
+            <input name="expiresAt" type="date" value="${r && r.expiresAt ? r.expiresAt.slice(0, 10) : ""}">
+            <div class="field__hint">After this date the campaign stops earning; existing wallet entries remain until their own expiry.</div>
+          </div>`,
+        submitLabel: r ? "Save campaign" : "Create campaign",
+        onSubmit: (fd) =>
+          actions.saveCashbackRule({
+            id: r ? r.id : null,
+            name: fd.get("name"),
+            rate: fd.get("rate"),
+            methods: fd.getAll("methods"),
+            customerEmail: fd.get("customerEmail"),
+            earnExpiryMonths: fd.get("earnExpiryMonths"),
+            maxEarnPerPayment: fd.get("maxEarnPerPayment"),
+            expiresAt: fd.get("expiresAt"),
+            priority: fd.get("priority"),
+          }),
+      });
+    },
+
+    cashbackDeactivate: (id) => actions.deactivateCashbackRule(id),
+
+    cashbackLedgerModal: (email) => {
+      const summary = cashbackSummary(email);
+      const entries = cashbackLedgerFor(email);
+      const typeLabel = (t) =>
+        t === "EARN" ? "Earned" : t === "REDEEM" ? "Redeemed" : "Reversed";
+      openModal({
+        title: "Cashback ledger",
+        subtitle: `${esc(email)} · available ${money(summary.available)} · earned ${money(summary.earned)} · redeemed ${money(summary.redeemed)}`,
+        body: `
+          <table class="table table--compact">
+            <thead><tr><th>Type</th><th class="num">Amount</th><th>When</th><th>Expires</th><th>Reference</th></tr></thead>
+            <tbody>
+              ${entries
+                .map(
+                  (e) => `
+                <tr>
+                  <td>${typeLabel(e.type)}</td>
+                  <td class="num ${e.type === "EARN" ? "" : "sub"}">${e.type === "EARN" ? "+" : "&minus;"}${money(e.amount)}</td>
+                  <td class="sub">${fmtDateTime(e.at)}</td>
+                  <td class="sub">${e.expiresAt ? fmtDay(e.expiresAt) : "—"}</td>
+                  <td class="sub">${esc(e.ruleName || e.note || (e.paymentId ? "Payment" : ""))}</td>
+                </tr>`,
+                )
+                .join("") || '<tr><td colspan="5" class="sub">No entries yet.</td></tr>'}
+            </tbody>
+          </table>
+          <div class="banner banner--info" style="margin-top:14px">
+            <span class="banner__icon">&#8635;</span>
+            <div>Expired EARN entries stay visible for audit but are excluded from the available balance.</div>
+          </div>`,
+        submitLabel: "Close",
+        onSubmit: () => {},
+      });
+    },
+
+    redeemCashbackModal: (invId) => {
+      const inv = sel.invoice(invId);
+      if (!inv) return;
+      const job = sel.job(inv.jobId);
+      const available = cashbackBalance(job.customerEmail);
+      const max = Math.min(available, inv.balance);
+      if (max <= 0) {
+        toast("No cashback is available for this customer.", "warn");
+        return;
+      }
+      openModal({
+        title: "Redeem cashback",
+        subtitle: `Invoice ${inv.no} · balance ${money(inv.balance)} · wallet ${money(available)}`,
+        body: `
+          <div class="field">
+            <label>Amount to redeem (max ${money(max)})</label>
+            <input name="amount" type="number" step="0.01" min="0.01" max="${(max / 100).toFixed(2)}" value="${(max / 100).toFixed(2)}" required>
+            <div class="field__hint">Cashback is a payment tender. It reduces the amount owed but does not change the invoice total or its tax.</div>
+          </div>
+          <div class="banner banner--ok" style="margin:0">
+            <span class="banner__icon">&#8635;</span>
+            <div>A CASHBACK payment and receipt will be created. The remaining balance can still be paid by card, cash or bKash.</div>
+          </div>`,
+        submitLabel: "Redeem",
+        onSubmit: (fd) =>
+          actions.recordPayment(
+            invId,
+            Math.round(Number(fd.get("amount")) * 100),
+            "CASHBACK",
+            "CASHBACK",
+            null,
+            "Cashback wallet redemption",
+          ),
       });
     },
 
@@ -511,6 +979,7 @@
       if (!rc) return;
       const inv = sel.invoice(rc.invoiceId);
       const job = sel.job(rc.jobId);
+      const p = sel.payment(rc.paymentId);
       const w = global.open("", "_blank", "width=700,height=800");
       if (!w) {
         toast("Pop-up blocked — allow pop-ups to print the receipt.", "warn");
@@ -527,6 +996,7 @@
            <section class="d-totals"><table>
              <tr><td>Amount received</td><td class="num"><b>${money(rc.amount || 0)}</b></td></tr>
              <tr><td>Method</td><td class="num">${rc.method || "—"}</td></tr>
+             ${p && p.discountCode ? `<tr><td>Settlement discount (excl. tax)</td><td class="num">${esc(p.discountCode)} · −${money(p.discountAmount || 0)}</td></tr>` : ""}
              <tr><td>Paid to date</td><td class="num">${money(rc.paidToDate || 0)}</td></tr>
              <tr class="d-due"><td>Balance after</td><td class="num">${money(rc.balanceAfter || 0)}</td></tr>
            </table></section>
@@ -650,18 +1120,22 @@
     payModal: (invId) => {
       const inv = sel.invoice(invId);
       if (!inv) return;
+      const job = sel.job(inv.jobId);
       const depOutstanding = Math.max(0, inv.depositRequired - inv.amountPaid);
       const defaultAmount = depOutstanding > 0 ? depOutstanding : inv.balance;
       const defaultType = depOutstanding > 0 ? "DEPOSIT" : "STANDARD";
+      const payRules = activeDiscounts().filter((d) => d.level === "PAYMENT");
+      const cashback = cashbackBalance(job.customerEmail);
 
       openModal({
         title: depOutstanding > 0 ? "Collect deposit" : "Record payment",
-        subtitle: `Invoice ${inv.no} · remaining balance ${money(inv.balance)}`,
+        subtitle: `Invoice ${inv.no} · remaining balance ${money(inv.balance)}${cashback ? ` · cashback ${money(cashback)}` : ""}`,
         body: `
           <div class="field">
-            <label>Amount (USD)</label>
+            <label>${payRules.length ? "Amount to settle (before discount)" : "Amount (USD)"}</label>
             <input name="amount" type="number" step="0.01" min="0" max="${(inv.balance / 100).toFixed(2)}"
                    value="${(defaultAmount / 100).toFixed(2)}" required>
+            ${payRules.length ? '<div class="field__hint">Enter the invoice value this payment is settling. The preview shows the cash to collect after any discount.</div>' : ""}
           </div>
           <div class="field">
             <label>Payment type</label>
@@ -673,12 +1147,38 @@
           </div>
           <div class="field">
             <label>Method</label>
-            <select name="method">
+            <select name="method" data-pay-method>
               <option value="CARD">Card</option>
+              <option value="BKASH">bKash</option>
               <option value="BANK_TRANSFER">Bank transfer</option>
               <option value="CASH">Cash</option>
               <option value="ONLINE">Online gateway</option>
             </select>
+          </div>
+          ${
+            payRules.length
+              ? `<div class="field">
+            <label>Settlement discount</label>
+            <select name="discountRuleId" data-pay-discount>
+              <option value="">No discount</option>
+              ${payRules
+                .map(
+                  (d) =>
+                    `<option value="${d.id}" data-methods="${(d.methods || []).join(",")}">${esc(d.code)} · ${esc(discountLabel(d))} · ${esc((d.methods || []).map((m) => m.replace(/_/g, " ").toLowerCase()).join(", ") || "any method")}</option>`,
+                )
+                .join("")}
+            </select>
+            <div class="field__hint">The discount applies only to this payment's cash/bKash share. You can take several payments on one invoice; earlier payments are carried onto the reissued invoice and tax is recalculated. Cash and bKash rules are filtered by the selected method.</div>
+          </div>
+          <div class="field">
+            <label>Discount note</label>
+            <input name="discountNote" placeholder="e.g. Customer switched the balance to cash.">
+          </div>`
+              : ""
+          }
+          <div class="banner banner--info" style="margin:0">
+            <span class="banner__icon">&#37;</span>
+            <div data-pay-preview></div>
           </div>
           <div class="banner banner--ok" style="margin:0">
             <span class="banner__icon">&#9993;</span>
@@ -691,9 +1191,57 @@
             Math.round(Number(fd.get("amount")) * 100),
             fd.get("type"),
             fd.get("method"),
+            fd.get("discountRuleId") || null,
+            fd.get("discountNote") || "",
           );
         },
       });
+
+      const form = document.getElementById("modalForm");
+      const method = form && form.querySelector("[data-pay-method]");
+      const discount = form && form.querySelector("[data-pay-discount]");
+      const amount = form && form.querySelector('input[name="amount"]');
+      const preview = form && form.querySelector("[data-pay-preview]");
+      if (!form || !method || !amount || !preview) return;
+
+      const refreshPayPreview = () => {
+        const entered = Math.round(Number(amount.value || 0) * 100);
+        const payAmount = Math.max(
+          0,
+          Math.min(entered || inv.balance, inv.balance),
+        );
+        const chosen = discount ? discountById(discount.value) : null;
+        if (chosen) {
+          const p = previewPaymentDiscount(invId, chosen.id, payAmount);
+          if (!p) {
+            preview.innerHTML = `<b>${esc(chosen.code)}</b> is not available for this payment.`;
+            return;
+          }
+          preview.innerHTML = `<b>${esc(chosen.code)}</b> applies to this payment: discount <b>${money(p.discountAmount)}</b> on a ${money(payAmount)} payment; collect <b>${money(p.cashDue)}</b>; balance after <b>${money(p.balanceAfter)}</b>.`;
+        } else {
+          const after = Math.max(0, inv.balance - payAmount);
+          preview.innerHTML = `No settlement discount. Collect <b>${money(payAmount)}</b>; balance after <b>${money(after)}</b>.`;
+        }
+      };
+
+      const syncMethods = () => {
+        if (!discount) return refreshPayPreview();
+        let selectedInvalid = false;
+        Array.from(discount.options).forEach((opt) => {
+          if (!opt.value) return;
+          const allowed = (opt.dataset.methods || "").split(",").filter(Boolean);
+          const ok = !allowed.length || allowed.indexOf(method.value) !== -1;
+          opt.disabled = !ok;
+          if (!ok && opt.selected) selectedInvalid = true;
+        });
+        if (selectedInvalid) discount.value = "";
+        refreshPayPreview();
+      };
+
+      method.addEventListener("change", syncMethods);
+      if (discount) discount.addEventListener("change", refreshPayPreview);
+      amount.addEventListener("input", refreshPayPreview);
+      syncMethods();
     },
 
     receiptModal: (recId) => {
@@ -726,7 +1274,8 @@
             <tbody>
               <tr><td>Status</td><td class="num"><b>${rc.status === "VOID" ? "Void" : "Valid"}</b></td></tr>
               <tr><td>Payment</td><td class="num mono">${p.no}</td></tr>
-              <tr><td>Type</td><td class="num">${p.type} · ${p.method}</td></tr>
+              <tr><td>Type</td><td class="num">${p.method === "CASHBACK" ? "Cashback redeemed" : p.type + " · " + p.method}</td></tr>
+              ${p.discountCode ? `<tr><td>Settlement discount</td><td class="num">${esc(p.discountCode)} · &minus;${money(p.discountAmount || 0)}</td></tr>` : ""}
               <tr><td>Amount</td><td class="num"><b>${money(p.amount)}</b></td></tr>
               <tr><td>Paid at</td><td class="num">${fmtDateTime(p.paidAt)}</td></tr>
               <tr><td>Paid to date on this receipt</td><td class="num">${money(rc.paidToDate || 0)}</td></tr>

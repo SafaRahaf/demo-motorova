@@ -19,7 +19,7 @@ garage, the garage quotes, the garage records what the customer decided and take
 | Area            | Garage sees                    |
 | --------------- | ------------------------------ |
 | Document screen | **Invoice**                    |
-| Sidebar         | Jobs · **Taxes** · **Catalog** |
+| Sidebar         | Jobs · **Taxes** · **Discounts** · **Cashback** · **Catalog** |
 
 Customer-facing statuses still mean exactly what they say: **Pending Customer Approval** = _"sent to the
 customer, waiting for their answer"_. When the customer says yes (in person, on the phone, by email) the
@@ -35,7 +35,16 @@ garage clicks **Accept & lock**, and the audit trail records the decision and th
 
 ## What's new in this round
 
-### 0. Garage-side job creation, per-payment balances, quote→invoice traceability
+### 0. Universal discounts, split payments and cashback
+
+- **One discount engine** for `LINE`, `DOCUMENT` and `PAYMENT` discounts, with `PERCENT`, `FIXED` and line-only `PRICE_OVERRIDE`. See `DISCOUNTS.md`.
+- **Multiple payments per invoice.** A cash/bKash discount applies to that payment's net share, so a customer can pay part on card and take the cash discount on the balance — or pay cash first and card later.
+- **Payment discounts survive the reissue.** The invoice is voided and reissued with the accumulated fixed settlement discounts; every earlier payment and receipt is re-pointed to the live document, so the balance never loses money.
+- **Method-specific rules:** seeded `CASH-10` (cash only) and `BKASH-1` (bKash only, 1%). Card, bank transfer and online have no rule by default. Create any custom rule on the **Discounts** screen.
+- **Post-issue document discounts** can also land after a partial payment, as long as the new total does not fall below the amount already paid. Otherwise the credit-note/refund path is required.
+- **Cashback wallet** on the **Cashback** screen. Campaigns are configurable by rate, payment method, customer email, expiry and cap. Cashback is earned on successful payments and redeemed later as a `CASHBACK` payment tender — it reduces the balance without changing invoice tax. See `CASHBACK.md`.
+
+### 1. Garage-side job creation, per-payment balances, quote→invoice traceability
 
 - **+ New job** in the sidebar (garage role): customer + vehicle + complaint → job in `QUOTING`. Nothing priced yet; the next click is **+ New quote**.
 - **Remaining balance on every payment**: the Payments ledger has a **Remaining after** column, and each invoice card shows `Total · paid · remaining`.

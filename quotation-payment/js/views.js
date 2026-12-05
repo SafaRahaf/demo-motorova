@@ -22,6 +22,16 @@
     taxRateLabel,
     invoiceNeedsUpdate,
     buildLines,
+    activeDiscounts,
+    discountLabel,
+    discountReasonLabel,
+    lineDiscountAmount,
+    quoteCashPreview,
+    quotePaymentPreview,
+    cashbackBalance,
+    cashbackSummary,
+    cashbackCustomers,
+    cashbackLedgerFor,
   } = St;
 
   /* ---------------- helpers ---------------- */
@@ -141,6 +151,59 @@
     return `<span class="taxchip">${esc(line.taxCode)} ${rate}${line.taxInclusive ? " incl." : ""}</span>`;
   };
 
+  /* discount chip shown under a line description */
+  const discountChip = (d) => {
+    if (!d) return "";
+    const state =
+      d.status === "PENDING"
+        ? " · pending"
+        : d.status === "REJECTED"
+          ? " · rejected"
+          : "";
+    return `<span class="taxchip taxchip--discount" title="${esc(d.status)}">${esc(d.code)} ${esc(discountLabel(d))}${state}</span>`;
+  };
+
+  /* Document discount rows shared by quotes and invoices. Pending rows stay
+     visible but are never included in the total. */
+  const discountRows = (t) => {
+    if (!t.discounts || !t.discounts.length) return "";
+    return t.discounts
+      .filter((d) => d.status !== "REJECTED")
+      .map((d) => {
+        const pending = d.status === "PENDING";
+        return `<div class="totals__row totals__row--discount ${pending ? "is-pending" : ""}">
+          <span>${esc(d.name || d.code)} <span class="sub">${esc(d.code)} · ${esc(discountReasonLabel(d.reason))}${d.level === "PAYMENT" ? " · payment" : ""}${pending ? " · pending approval" : ""}</span></span>
+          <span>${pending ? money(d.amount) : "&minus;" + money(d.amount)}</span>
+        </div>`;
+      })
+      .join("");
+  };
+
+  const DISCOUNT_LEVEL = {
+    LINE: "Line",
+    DOCUMENT: "Document",
+    PAYMENT: "Payment",
+  };
+  const DISCOUNT_TYPE = {
+    PERCENT: "Percent",
+    FIXED: "Fixed",
+    PRICE_OVERRIDE: "Price override",
+  };
+  const discountConditions = (d) => {
+    const bits = [];
+    if (d.methods && d.methods.length)
+      bits.push(
+        d.methods.map((m) => m.replace(/_/g, " ").toLowerCase()).join(", "),
+      );
+    if (d.minSubtotal) bits.push("min " + money(d.minSubtotal));
+    if (d.cap) bits.push("cap " + money(d.cap));
+    if (d.expiresAt) bits.push("until " + fmtDay(d.expiresAt));
+    if (d.maxUses) bits.push(`${d.used || 0}/${d.maxUses} uses`);
+    if (d.requiresApproval) bits.push("approval");
+    if (d.stackable === false) bits.push("exclusive");
+    return bits.join(" · ") || "always";
+  };
+
   /* one shared tax breakdown block for quotes AND invoices */
   function taxBlock(taxes) {
     if (!taxes || !taxes.length) return "";
@@ -177,6 +240,8 @@
       <div class="navlist">
         <button class="${S.screen === "job" ? "is-active" : ""}" data-act="screen" data-id="job">Jobs</button>
         <button class="${S.screen === "taxes" ? "is-active" : ""}" data-act="screen" data-id="taxes">Taxes</button>
+        <button class="${S.screen === "discounts" ? "is-active" : ""}" data-act="screen" data-id="discounts">Discounts</button>
+        <button class="${S.screen === "cashback" ? "is-active" : ""}" data-act="screen" data-id="cashback">Cashback</button>
         <button class="${S.screen === "services" ? "is-active" : ""}" data-act="screen" data-id="services">Catalog</button>
       </div>`
         : "";
@@ -188,15 +253,25 @@
               "Tax engine",
               "Rates are versioned — changing one never rewrites an existing quote or invoice.",
             ]
-          : S.screen === "services"
+          : S.screen === "discounts"
             ? [
-                "Service catalog",
-                "Default prices and taxes used when the garage builds a quote.",
+                "Discount engine",
+                "Rules are snapshotted onto documents. Only approved discounts affect a total, and tax is recalculated.",
               ]
-            : [
-                "Quote builder",
-                "Running full screen. Use Back to job to leave without saving.",
-              ];
+            : S.screen === "cashback"
+            ? [
+                "Cashback",
+                "Campaigns earn a percentage of successful payments. The wallet is redeemed as a payment tender on a later invoice, not as a discount.",
+              ]
+            : S.screen === "services"
+              ? [
+                  "Service catalog",
+                  "Default prices and taxes used when the garage builds a quote.",
+                ]
+              : [
+                  "Quote builder",
+                  "Running full screen. Use Back to job to leave without saving.",
+                ];
       document.getElementById("sidebar").innerHTML =
         nav +
         `
@@ -251,6 +326,14 @@
     const main = document.getElementById("main");
     if (S.screen === "taxes") {
       main.innerHTML = viewTaxes();
+      return;
+    }
+    if (S.screen === "discounts") {
+      main.innerHTML = viewDiscounts();
+      return;
+    }
+    if (S.screen === "cashback") {
+      main.innerHTML = viewCashback();
       return;
     }
     if (S.screen === "services") {
@@ -541,6 +624,15 @@
     const myTurn = isMyTurn(q);
     const editable = editing && isOpen(q) && S.role === "customer";
     const canEditTax = editable;
+    const pendingDiscounts = (q.discounts || [])
+      .filter((d) => d.status === "PENDING")
+      .concat(
+        (q.items || [])
+          .map((i) => i.discount)
+          .filter((d) => d && d.status === "PENDING"),
+      );
+    const cashPreview = isOpen(q) ? quotePaymentPreview(q, "CASH") : null;
+    const bkashPreview = isOpen(q) ? quotePaymentPreview(q, "BKASH") : null;
 
     const header = `
       <div class="card__head">
@@ -592,6 +684,28 @@
       );
     }
 
+    let discountNotice = "";
+    if (pendingDiscounts.length) {
+      discountNotice = `<div class="card__body" style="padding-bottom:0">${banner(
+        "info",
+        "&#37;",
+        `<b>Discount pending approval.</b> ${pendingDiscounts.length} discount${
+          pendingDiscounts.length === 1 ? "" : "s"
+        } on this quote ${
+          pendingDiscounts.length === 1 ? "is" : "are"
+        } not included in the total until approved.
+         <div class="row" style="margin-top:8px">
+           ${pendingDiscounts
+             .map(
+               (d) =>
+                 `${btn(`Approve ${d.code}`, "discountApprove", q.id, "btn btn--ok btn--sm", `data-discount="${d.id}"`)}
+                  ${btn("Reject", "discountReject", q.id, "btn btn--danger-soft btn--sm", `data-discount="${d.id}"`)}`,
+             )
+             .join("")}
+         </div>`,
+      )}</div>`;
+    }
+
     /* ---- items ---- */
     const taxOptions = (line) =>
       `<option value="">No tax</option>` +
@@ -607,7 +721,7 @@
         if (editable) {
           return `<tr>
           <td><input type="text" data-item-id="${i.id}" data-quote-id="${q.id}" data-field="description" value="${esc(i.description)}">
-              ${taxChip(i)}</td>
+              ${taxChip(i)} ${i.discount ? discountChip(i.discount) : ""}</td>
           <td class="num" style="width:78px"><input class="num-input" type="number" step="0.5" min="0"
               data-item-id="${i.id}" data-quote-id="${q.id}" data-field="qty" value="${i.qty}"></td>
           <td class="num" style="width:100px"><input class="num-input" type="number" step="0.01" min="0"
@@ -624,6 +738,7 @@
         <td>
           <div>${esc(i.description)}</div>
           <div class="sub">${esc(String(i.kind).replace(/_/g, " ").toLowerCase())}${i.packageRef ? " · package" : ""} ${taxChip(i)}</div>
+          ${i.discount ? (i.discount.status === "APPROVED" ? `<div class="sub">${discountChip(i.discount)} &minus;${money(lineDiscountAmount(i))}</div>` : `<div class="sub">${discountChip(i.discount)}</div>`) : ""}
         </td>
         <td class="num">${i.qty}</td>
         <td class="num">${money(i.unitPrice)}${orig}</td>
@@ -648,9 +763,13 @@
       <div class="card__body" style="border-top:1px solid var(--line)">
         <div class="totals">
           <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(t.subtotal)}</span></div>
+          ${discountRows(t)}
           ${taxBlock(t.taxes)}
           <div class="totals__row totals__row--major"><span>Total</span><span>${money(t.total)}</span></div>
+          ${cashPreview ? `<div class="totals__row totals__row--discount"><span>Cash price <span class="sub">${esc(cashPreview.rule.code)} · if settled in cash</span></span><span>${money(cashPreview.total)}</span></div>` : ""}
+          ${bkashPreview ? `<div class="totals__row totals__row--discount"><span>bKash price <span class="sub">${esc(bkashPreview.rule.code)} · if settled by bKash</span></span><span>${money(bkashPreview.total)}</span></div>` : ""}
           ${dep > 0 ? `<div class="totals__row"><span>Deposit (${q.depositType === "PERCENT" ? q.depositValue + "%" : "flat"})</span><span>${money(dep)}</span></div>` : ""}
+          ${t.discounts.some((d) => d.status !== "APPROVED") ? `<div class="sub" style="margin-top:4px">Pending discounts are shown for review but not included in the total.</div>` : ""}
         </div>
       </div>`;
 
@@ -689,12 +808,14 @@
         actionsHtml = `
           ${btn("Open in builder", editAct, q.id, "btn btn--primary")}
           ${btn("Add condition", "addCondition", q.id)}
+          ${S.role === "garage" ? btn("Add discount", "applyQuoteDiscountModal", q.id, "btn btn--ghost btn--sm") : ""}
           <span class="spacer"></span>
           ${btn("Send to customer", "sendQuote", q.id, "btn btn--ok")}`;
       } else {
         actionsHtml = `
           ${btn(S.role === "garage" ? "Edit in builder" : "Counter-offer / edit", editAct, q.id)}
           ${btn("Add condition", "addCondition", q.id)}
+          ${S.role === "garage" ? btn("Add discount", "applyQuoteDiscountModal", q.id, "btn btn--ghost btn--sm") : ""}
           <span class="spacer"></span>
           ${btn("Reject", "rejectQuote", q.id, "btn btn--danger-soft")}
           ${btn("Accept &amp; lock", "acceptQuote", q.id, "btn btn--ok")}`;
@@ -714,8 +835,26 @@
       <div class="card quote ${q.status === "ACCEPTED" ? "is-locked" : ""}">
         ${header}
         ${notice ? `<div class="card__body" style="padding-bottom:0">${notice}</div>` : ""}
+        ${discountNotice}
         ${itemsTable}
         ${totals}
+        ${
+          isOpen(q) &&
+          S.role === "garage" &&
+          t.discounts.some((d) => d.status === "APPROVED")
+            ? `<div class="card__body" style="padding-top:0">
+                 <div class="sub">Applied discounts:
+                   ${t.discounts
+                     .filter((d) => d.status === "APPROVED")
+                     .map(
+                       (d) =>
+                         `${esc(d.code)} <button type="button" class="link" data-act="removeQuoteDiscount" data-id="${q.id}" data-discount="${d.id}">remove</button>`,
+                     )
+                     .join(" · ")}
+                 </div>
+               </div>`
+            : ""
+        }
         ${conds}
         ${revs}
         <div class="card__foot">${actionsHtml}</div>
@@ -913,6 +1052,7 @@
   }
 
   function proformaDoc(job, doc) {
+    const dt = docTotals(doc.lines, doc.discounts);
     return `
       <div class="card">
         <div class="card__body" style="padding-bottom:0">
@@ -939,9 +1079,10 @@
           ${linesTable(doc)}
           <div class="card__body" style="padding:16px 0 0">
             <div class="totals">
-              <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(doc.subtotal)}</span></div>
-              ${taxBlock(doc.taxes)}
-              <div class="totals__row totals__row--major"><span>Estimated total</span><span>${money(doc.total)}</span></div>
+              <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(dt.subtotal)}</span></div>
+              ${discountRows(dt)}
+              ${taxBlock(dt.taxes)}
+              <div class="totals__row totals__row--major"><span>Estimated total</span><span>${money(dt.total)}</span></div>
               ${doc.depositRequired > 0 ? `<div class="totals__row"><span>Deposit that will be required</span><span>${money(doc.depositRequired)}</span></div>` : ""}
             </div>
           </div>
@@ -966,6 +1107,7 @@
           <td>
             <div>${esc(l.description)}</div>
             <div class="sub">${l.isAddon ? '<span class="tag tag--addon">Add-on</span> ' : ""}${l.quoteType === "SETTLEMENT" ? '<span class="tag tag--set">Settlement</span> ' : ""}${taxChip(l)}</div>
+            ${l.discount ? `<div class="sub">${discountChip(l.discount)}${l.discount.status === "APPROVED" ? " &minus;" + money(lineDiscountAmount(l)) : ""}</div>` : ""}
           </td>
           <td class="num">${l.qty}</td>
           <td class="num">${money(l.unitPrice)}</td>
@@ -1039,11 +1181,12 @@
         : "Tax invoice";
     const receipts = sel.receiptsForInvoice(inv.id);
     const valid = receipts.filter((r) => r.status === "VALID");
+    const dt = docTotals(inv.lines, inv.discounts);
 
     const lineRows = (inv.lines || [])
       .map(
         (l) => `<tr>
-          <td>${esc(l.description)}${l.isAddon ? ' <span class="d-tag">Add-on</span>' : ""}${l.taxCode ? ` <span class="d-tag d-tag--tax">${esc(l.taxCode)}</span>` : ""}</td>
+          <td>${esc(l.description)}${l.isAddon ? ' <span class="d-tag">Add-on</span>' : ""}${l.discount ? ` <span class="d-tag d-tag--tax">${esc(l.discount.code)}</span>` : ""}${l.taxCode ? ` <span class="d-tag d-tag--tax">${esc(l.taxCode)}</span>` : ""}</td>
           <td class="num">${l.qty}</td>
           <td class="num">${money(l.unitPrice)}</td>
           <td class="num">${money(lineTotal(l))}</td>
@@ -1051,11 +1194,21 @@
       )
       .join("");
 
-    const taxRows = (inv.taxes || [])
+    const taxRows = (dt.taxes || [])
       .map(
         (t) => `<tr>
           <td class="d-muted">${esc(t.code)} ${t.kind === "PERCENT" ? (t.value / 100).toFixed(2) + "%" : money(t.value) + "/unit"}${t.inclusive ? " (included)" : ""}</td>
           <td class="num">${money(t.amount)}</td>
+        </tr>`,
+      )
+      .join("");
+
+    const discountRowsHtml = (dt.discounts || [])
+      .filter((d) => d.status === "APPROVED")
+      .map(
+        (d) => `<tr>
+          <td class="d-muted">Discount · ${esc(d.code)} ${esc(d.name || "")}</td>
+          <td class="num">&minus;${money(d.amount)}</td>
         </tr>`,
       )
       .join("");
@@ -1095,9 +1248,10 @@
 
       <section class="d-totals">
         <table>
-          <tr><td>Subtotal (excl. tax)</td><td class="num">${money(inv.subtotal)}</td></tr>
+          <tr><td>Subtotal (excl. tax)</td><td class="num">${money(dt.subtotal)}</td></tr>
+          ${discountRowsHtml}
           ${taxRows}
-          <tr class="d-major"><td>Total</td><td class="num">${money(inv.total)}</td></tr>
+          <tr class="d-major"><td>Total</td><td class="num">${money(dt.total)}</td></tr>
           ${inv.carriedPaid > 0 ? `<tr><td>Paid on consolidated invoices</td><td class="num">&minus;${money(inv.carriedPaid)}</td></tr>` : ""}
           ${valid.length ? `<tr><td colspan="2" class="d-section">Receipts — payments received, not charges</td></tr>` : ""}
           ${valid.map((r) => `<tr><td class="d-muted">${esc(r.no)} · ${esc(r.method || "")} · ${fmtDay(r.issuedAt)}</td><td class="num">&minus;${money(r.amount || 0)}</td></tr>`).join("")}
@@ -1127,6 +1281,8 @@
     const credits = sel.creditNotesForInvoice(inv.id);
     const stale =
       inv.kind === "TAX_INVOICE" ? invoiceNeedsUpdate(job.id) : null;
+    const dt = docTotals(inv.lines, inv.discounts);
+    const cashbackAvailable = cashbackBalance(job.customerEmail);
 
     return `
       <div class="card">
@@ -1186,9 +1342,10 @@
 
           <div class="card__body" style="padding:16px 0 0">
             <div class="totals">
-              <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(inv.subtotal)}</span></div>
-              ${taxBlock(inv.taxes)}
-              <div class="totals__row totals__row--major"><span>Total</span><span>${money(inv.total)}</span></div>
+              <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(dt.subtotal)}</span></div>
+              ${discountRows(dt)}
+              ${taxBlock(dt.taxes)}
+              <div class="totals__row totals__row--major"><span>Total</span><span>${money(dt.total)}</span></div>
               ${inv.carriedPaid > 0 ? `<div class="totals__row totals__row--carried"><span>Paid on consolidated invoices <span class="sub">(${(inv.combinedFromInvoiceIds || []).length} documents)</span></span><span>&minus;${money(inv.carriedPaid)}</span></div>` : ""}
               ${inv.refunded > 0 ? `<div class="totals__row"><span>Refunded</span><span>${money(inv.refunded)}</span></div>` : ""}
               <div class="totals__row totals__row--due ${inv.balance === 0 ? "is-zero" : "is-due"}">
@@ -1220,8 +1377,33 @@
                 )
               : `<span class="turn-hint">${inv.kind === "TAX_INVOICE" ? "Settled in full." : "Zero-dollar warranty document."}</span>`
           }
+          ${
+            inv.kind === "TAX_INVOICE" &&
+            inv.balance > 0 &&
+            cashbackAvailable > 0 &&
+            S.role === "garage"
+              ? btn(
+                  `Redeem cashback (${money(Math.min(cashbackAvailable, inv.balance))})`,
+                  "redeemCashbackModal",
+                  inv.id,
+                  "btn btn--ghost btn--sm",
+                )
+              : ""
+          }
           ${stale && S.role === "garage" ? btn("Generate invoice for new work", "generateInvoices", job.id, "btn btn--primary") : ""}
           ${btn("Download", "downloadDoc", inv.id, "btn btn--ghost btn--sm", `title="Print to PDF or download a standalone copy"`)}
+          ${
+            inv.kind === "TAX_INVOICE" &&
+            inv.balance > 0 &&
+            S.role === "garage"
+              ? btn(
+                  "Apply discount",
+                  "applyInvoiceDiscountModal",
+                  inv.id,
+                  "btn btn--ghost btn--sm",
+                )
+              : ""
+          }
           ${
             inv.kind === "TAX_INVOICE" &&
             inv.amountPaid === 0 &&
@@ -1303,6 +1485,7 @@
 
   /* A voided document: full detail, read-only, never payable. */
   function voidedDoc(job, inv) {
+    const dt = docTotals(inv.lines, inv.discounts);
     return `
       <div class="card">
         <div class="card__body" style="padding-bottom:0">
@@ -1337,8 +1520,9 @@
 
           <div class="card__body" style="padding:16px 0 0">
             <div class="totals">
-              <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(inv.subtotal)}</span></div>
-              ${taxBlock(inv.taxes)}
+              <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(dt.subtotal)}</span></div>
+              ${discountRows(dt)}
+              ${taxBlock(dt.taxes)}
               <div class="totals__row totals__row--major"><span>Total as issued</span><span>${money(inv.total)}</span></div>
               ${inv.carriedPaid > 0 ? `<div class="totals__row"><span>Carried forward from earlier invoices</span><span>${money(inv.carriedPaid)}</span></div>` : ""}
               <div class="totals__row totals__row--paid"><span>Paid at the time it was voided</span><span>&minus;${money(inv.amountPaid || 0)}</span></div>
@@ -1374,7 +1558,7 @@
         const rc = sel.receiptForPayment(p.id);
         const inv = sel.invoice(p.invoiceId);
         return `<tr>
-        <td><span class="mono">${esc(p.no)}</span><div class="sub">${esc(p.type)} · ${esc(p.method)}</div></td>
+        <td><span class="mono">${esc(p.no)}</span><div class="sub">${esc(p.type)} · ${esc(p.method)}${p.discountCode ? " · " + esc(p.discountCode) : ""}</div></td>
         <td>
           <span class="mono">${esc(inv ? inv.no : "—")}</span>
           ${
@@ -1750,7 +1934,15 @@
         <td style="width:150px">
           <select class="tax-select" data-tax-select data-quote-id="${q.id}" data-item-id="${i.id}">${taxOptions(i)}</select>
         </td>
-        <td class="num" id="lt-${i.id}" style="width:92px">${money(lineTotal(i))}</td>
+        <td class="num" id="lt-${i.id}" style="width:92px">
+          ${money(lineTotal(i))}
+          <div class="sub">
+            ${i.discount ? discountChip(i.discount) : ""}
+            ${i.discount && i.discount.status === "APPROVED" ? `&minus;${money(lineDiscountAmount(i))}` : ""}
+            <button type="button" class="link" data-act="applyLineDiscountModal" data-id="${q.id}" data-item="${i.id}">${i.discount ? "change" : "+ discount"}</button>
+            ${i.discount ? `<button type="button" class="link" data-act="removeLineDiscount" data-id="${q.id}" data-item="${i.id}">remove</button>` : ""}
+          </div>
+        </td>
         <td style="width:36px"><button type="button" class="icon-btn" data-act="builderRemove" data-id="${i.id}">&#10005;</button></td>
       </tr>`,
           )
@@ -1786,9 +1978,11 @@
         <div class="card__body" style="border-top:1px solid var(--line)">
           <div class="totals">
             <div class="totals__row"><span>Subtotal <span class="sub">(excl. tax)</span></span><span>${money(totals.subtotal)}</span></div>
+            ${discountRows(totals)}
             ${taxBlock(totals.taxes)}
             <div class="totals__row totals__row--major"><span>Total</span><span id="qtotal-${q.id}">${money(totals.total)}</span></div>
             ${dep > 0 ? `<div class="totals__row"><span>Deposit</span><span>${money(dep)}</span></div>` : ""}
+            ${totals.discounts.some((d) => d.status !== "APPROVED") ? `<div class="sub" style="margin-top:4px">Pending discounts are excluded from the total until approved.</div>` : ""}
           </div>
         </div>
 
@@ -1816,6 +2010,7 @@
             </label>`
               : ""
           }
+          ${btn("+ Discount", "applyQuoteDiscountModal", q.id, "btn btn--ghost btn--sm")}
           ${btn("+ Condition", "addCondition", q.id, "btn btn--ghost btn--sm")}
           <span class="spacer"></span>
           ${btn("Back to job", "closeBuilder", null)}
@@ -1844,9 +2039,222 @@
           : ""
       }
 
+      ${
+        (q.discounts || []).some((d) => d.status === "PENDING")
+          ? banner(
+              "warn",
+              "&#37;",
+              "<b>Discount pending approval.</b> Pending discounts are visible below but excluded from the total until approved.",
+            )
+          : ""
+      }
+
       <div class="builder">
         ${side}
         ${main}
+      </div>`;
+  }
+
+  /* =========================================================
+     DISCOUNTS SCREEN
+     ========================================================= */
+  function viewDiscounts() {
+    const active = S.discounts.filter((d) => d.active);
+    const history = S.discounts.filter((d) => !d.active);
+
+    const row = (d, isActive) => `
+      <tr>
+        <td><span class="mono">${esc(d.code)}</span></td>
+        <td>${esc(d.name)}</td>
+        <td class="sub">${esc(DISCOUNT_LEVEL[d.level] || d.level)}</td>
+        <td class="sub">${esc(DISCOUNT_TYPE[d.type] || d.type)}</td>
+        <td class="num"><b>${esc(discountLabel(d))}</b></td>
+        <td class="sub">${esc(discountReasonLabel(d.reason))}</td>
+        <td class="sub">${esc(discountConditions(d))}</td>
+        <td class="num sub">${d.used || 0}</td>
+        <td>${isActive ? pill("ISSUED") : pill("SUPERSEDED")}</td>
+        <td class="nowrap">
+          ${
+            isActive
+              ? `${btn("Edit", "discountRuleModal", d.id, "btn btn--ghost btn--sm")}
+                 ${btn("Deactivate", "discountDeactivate", d.id, "btn btn--danger-soft btn--sm")}`
+              : ""
+          }
+        </td>
+      </tr>`;
+
+    return `
+      <div class="page-head">
+        <div>
+          <h2>Discounts</h2>
+          <p class="sub">One rule engine for line, document and payment discounts. Applied rules are
+             snapshotted onto the quote or invoice, so editing a rule never rewrites an issued document.</p>
+        </div>
+        ${btn("+ New discount", "discountRuleModal", null, "btn btn--primary")}
+      </div>
+
+      <div class="card">
+        <div class="card__head">
+          <div>
+            <div class="card__title">Active rules</div>
+            <div class="card__sub">Only approved discounts change a total. Cash and card rules are
+               matched against the payment method at the payment step.</div>
+          </div>
+        </div>
+        <table class="table">
+          <thead><tr>
+            <th>Code</th><th>Name</th><th>Level</th><th>Type</th><th class="num">Value</th>
+            <th>Reason</th><th>Conditions</th><th class="num">Used</th><th>Status</th><th></th>
+          </tr></thead>
+          <tbody>${active.map((d) => row(d, true)).join("")}</tbody>
+        </table>
+      </div>
+
+      ${
+        history.length
+          ? `
+      <div class="card">
+        <div class="card__head"><div><div class="card__title">History</div>
+          <div class="card__sub">Superseded rules. Documents keep the snapshot they were issued with.</div></div></div>
+        <table class="table">
+          <thead><tr>
+            <th>Code</th><th>Name</th><th>Level</th><th>Type</th><th class="num">Value</th>
+            <th>Reason</th><th>Conditions</th><th class="num">Used</th><th>Status</th><th></th>
+          </tr></thead>
+          <tbody>${history.map((d) => row(d, false)).join("")}</tbody>
+        </table>
+      </div>`
+          : ""
+      }
+
+      <div class="card">
+        <div class="card__body">
+          ${banner(
+            "info",
+            "&#37;",
+            `<b>How the three levels work.</b> A <b>line</b> discount reduces one line.
+             A <b>document</b> discount reduces the whole quote/invoice. A <b>payment</b> discount
+             is chosen when money is taken — use it for cash vs card. Document and payment discounts
+             reduce the taxable subtotal, so percent taxes are recalculated; fixed per-unit taxes stay put.`,
+          )}
+          <div class="sub">
+            Cash discounts are settlement discounts, not a silent edit to the tax figure. The invoice
+            always shows tax that matches the discounted price, and every application is written to the
+            audit trail with the rule snapshot, reason and approver.
+          </div>
+        </div>
+      </div>`;
+  }
+
+  /* =========================================================
+     CASHBACK SCREEN
+     ========================================================= */
+  function viewCashback() {
+    const active = S.cashbackRules.filter((r) => r.active);
+    const history = S.cashbackRules.filter((r) => !r.active);
+    const customers = cashbackCustomers();
+    const methodLabel = (r) =>
+      r.methods && r.methods.length
+        ? r.methods.map((m) => m.replace(/_/g, " ").toLowerCase()).join(", ")
+        : "Every method";
+
+    const row = (r, isActive) => `
+      <tr>
+        <td><b>${esc(r.name)}</b></td>
+        <td class="num"><b>${(r.rate / 100).toFixed(2)}%</b></td>
+        <td class="sub">${esc(methodLabel(r))}</td>
+        <td class="sub">${esc(r.customerEmail || "All customers")}</td>
+        <td class="num sub">${r.maxEarnPerPayment ? money(r.maxEarnPerPayment) : "—"}</td>
+        <td class="sub">${r.earnExpiryMonths ? `${r.earnExpiryMonths} months` : "Never"}</td>
+        <td class="sub">${r.expiresAt ? fmtDay(r.expiresAt) : "No end date"}</td>
+        <td class="num sub">${r.priority || 100}</td>
+        <td>${isActive ? pill("ISSUED") : pill("SUPERSEDED")}</td>
+        <td class="nowrap">
+          ${
+            isActive
+              ? `${btn("Edit", "cashbackRuleModal", r.id, "btn btn--ghost btn--sm")}
+                 ${btn("Deactivate", "cashbackDeactivate", r.id, "btn btn--danger-soft btn--sm")}`
+              : ""
+          }
+        </td>
+      </tr>`;
+
+    const walletRow = (c) => `
+      <tr>
+        <td><b>${esc(c.name)}</b><div class="sub">${esc(c.email)}</div></td>
+        <td class="num"><b>${money(c.available)}</b></td>
+        <td class="num sub">${money(c.earned)}</td>
+        <td class="num sub">${money(c.redeemed)}</td>
+        <td class="num sub">${c.expiring ? money(c.expiring) : "—"}</td>
+        <td class="nowrap">${btn("Ledger", "cashbackLedgerModal", esc(c.email), "btn btn--ghost btn--sm")}</td>
+      </tr>`;
+
+    return `
+      <div class="page-head">
+        <div>
+          <h2>Cashback</h2>
+          <p class="sub">Campaigns earn a percentage of successful payments. The wallet is redeemed as a
+             payment tender on a later invoice, so it reduces what the customer owes without changing tax.</p>
+        </div>
+        ${btn("+ New campaign", "cashbackRuleModal", null, "btn btn--primary")}
+      </div>
+
+      <div class="card">
+        <div class="card__head">
+          <div>
+            <div class="card__title">Campaigns</div>
+            <div class="card__sub">Rate and method filters are snapshotted onto each EARN entry, so editing a
+               campaign never changes cashback already in a wallet.</div>
+          </div>
+        </div>
+        <table class="table">
+          <thead><tr>
+            <th>Campaign</th><th class="num">Rate</th><th>Earn on</th><th>Customer</th><th class="num">Max/payment</th>
+            <th>Earned cashback expires</th><th>Campaign ends</th><th class="num">Priority</th><th>Status</th><th></th>
+          </tr></thead>
+          <tbody>${active.map((r) => row(r, true)).join("") || '<tr><td colspan="10" class="sub">No active campaigns.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      ${
+        history.length
+          ? `
+      <div class="card">
+        <div class="card__head"><div><div class="card__title">History</div>
+          <div class="card__sub">Deactivated campaigns. Existing wallet entries keep their original rate and expiry.</div></div></div>
+        <table class="table">
+          <thead><tr>
+            <th>Campaign</th><th class="num">Rate</th><th>Earn on</th><th>Customer</th><th class="num">Max/payment</th>
+            <th>Earned cashback expires</th><th>Campaign ends</th><th class="num">Priority</th><th>Status</th><th></th>
+          </tr></thead>
+          <tbody>${history.map((r) => row(r, false)).join("")}</tbody>
+        </table>
+      </div>`
+          : ""
+      }
+
+      <div class="card">
+        <div class="card__head"><div><div class="card__title">Customer wallets</div>
+          <div class="card__sub">Available balance excludes expired cashback and cashback already redeemed.</div></div></div>
+        <table class="table">
+          <thead><tr><th>Customer</th><th class="num">Available</th><th class="num">Earned</th>
+            <th class="num">Redeemed</th><th class="num">Expiring in 30 days</th><th></th></tr></thead>
+          <tbody>${customers.map(walletRow).join("") || '<tr><td colspan="6" class="sub">No customers yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card__body">
+          ${banner(
+            "info",
+            "&#8635;",
+            `<b>Cashback is a tender, not a discount.</b> Earning happens on the amount actually paid.
+             Redeeming creates a CASHBACK payment against the next invoice, which reduces the balance
+             but leaves the invoice's tax and discount totals untouched.`,
+          )}
+          <div class="sub">Refunds claw back the cashback earned on the refunded share. Expired EARN entries
+            stay in the ledger for audit but drop out of the available balance.</div>
+        </div>
       </div>`;
   }
 

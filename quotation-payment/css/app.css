@@ -1329,6 +1329,10 @@ button.rcpt-row:hover {
   gap: 10px;
   flex-wrap: wrap;
 }
+.row > .field {
+  flex: 1 1 160px;
+  margin-bottom: 0;
+}
 .spacer {
   flex: 1;
 }
@@ -1411,6 +1415,35 @@ button.rcpt-row:hover {
   background: var(--neutral-soft);
   color: var(--muted);
   font-weight: 600;
+}
+.taxchip--discount {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.totals__row--discount span:last-child {
+  color: var(--ok);
+  font-weight: 600;
+}
+.totals__row--discount.is-pending {
+  opacity: 0.6;
+}
+.totals__row--discount.is-pending span:last-child {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--brand);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link:hover {
+  color: var(--ink);
 }
 
 .totals__row--tax span:first-child {

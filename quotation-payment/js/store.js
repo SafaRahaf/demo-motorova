@@ -17,6 +17,11 @@
     d.setDate(d.getDate() + n);
     return d.toISOString();
   };
+  const addMonths = (iso, n) => {
+    const d = new Date(iso);
+    d.setMonth(d.getMonth() + n);
+    return d.toISOString();
+  };
   /* Display currency. Change these two values to switch the whole UI (£ ⇄ $).
      Stored money is always integer minor units, so this is display-only. */
   const CURRENCY = "GBP";
@@ -54,7 +59,7 @@
   /* ---------------- state ---------------- */
   const S = {
     role: "garage",
-    screen: "job", // 'job' | 'taxes' | 'services' | 'builder'
+    screen: "job", // 'job' | 'taxes' | 'discounts' | 'cashback' | 'services' | 'builder'
     jobId: "job_1",
     tab: "overview",
     editingQuoteId: null,
@@ -72,6 +77,9 @@
       reissueInvoiceOnPayment: false,
     },
     taxes: [],
+    discounts: [],
+    cashbackRules: [],
+    cashbackLedger: [],
     services: [],
     jobs: [],
     quotes: [],
@@ -105,6 +113,7 @@
     receipt: (id) => S.receipts.find((r) => r.id === id),
     receiptForPayment: (pid) => S.receipts.find((r) => r.paymentId === pid),
     service: (id) => S.services.find((s) => s.id === id),
+    discount: (id) => S.discounts.find((d) => d.id === id),
 
     quotesForJob: (jobId) =>
       S.quotes
@@ -295,37 +304,158 @@
     return line;
   }
 
-  /* Per-line maths. Returns gross (qty x price), net and tax. */
+  /* =========================================================
+     DISCOUNT ENGINE
+     One discount object, applied at three levels:
+       LINE      — one quote/invoice line
+       DOCUMENT  — the whole quote/invoice
+       PAYMENT   — chosen when money is taken (cash vs card)
+     Only APPROVED discounts change a total. The applied row stores a
+     snapshot of the rule, exactly like a line stores its tax snapshot.
+     ========================================================= */
+  const DISCOUNT_REASONS = {
+    NEGOTIATION: "Negotiation",
+    CASH_SETTLEMENT: "Cash settlement",
+    GOODWILL: "Goodwill",
+    PROMOTION: "Promotion",
+    LOYALTY: "Loyalty",
+    OTHER: "Other",
+  };
+  const discountReasonLabel = (r) => DISCOUNT_REASONS[r] || r || "Other";
+  const activeDiscounts = () => S.discounts.filter((d) => d.active);
+  const discountById = (id) => sel.discount(id);
+
+  const discountLabel = (d) => {
+    if (!d) return "";
+    if (d.type === "PERCENT")
+      return `${((d.value || 0) / 100).toFixed(2)}%`;
+    if (d.type === "PRICE_OVERRIDE") return "price override";
+    return money(d.value || 0);
+  };
+
+  /* The value of a document-level discount on a given base. */
+  function discountValue(d, base) {
+    if (!d) return 0;
+    let amt = 0;
+    if (d.type === "PERCENT")
+      amt = Math.round(((base || 0) * (d.value || 0)) / 10000);
+    else if (d.type === "FIXED") amt = Math.round(d.value || 0);
+    if (d.cap > 0) amt = Math.min(amt, d.cap);
+    return Math.max(0, Math.min(amt, base || 0));
+  }
+
+  /* A line can carry one discount. Price override stores the new unit price
+     in `value`; its discount amount is the difference from the list price. */
+  function lineDiscountAmount(line) {
+    const d = line.discount;
+    if (!d || d.status !== "APPROVED") return 0;
+    const gross = Math.round((line.qty || 0) * (line.unitPrice || 0));
+    if (d.type === "PRICE_OVERRIDE") {
+      const newGross = Math.round((d.value || 0) * (line.qty || 0));
+      return Math.max(0, gross - newGross);
+    }
+    return discountValue(d, gross);
+  }
+
+  /* Snapshot a rule onto a quote/invoice/line. */
+  function makeAppliedDiscount(rule, base, note, status) {
+    return {
+      id: uid("dsc"),
+      ruleId: rule.id,
+      code: rule.code,
+      name: rule.name,
+      level: rule.level,
+      type: rule.type,
+      value: rule.value || 0,
+      cap: rule.cap || 0,
+      reason: rule.reason || "OTHER",
+      note: (note || "").trim(),
+      base: base || 0,
+      amount: discountValue(rule, base || 0),
+      appliedBy: "Garage",
+      approvedBy: status === "APPROVED" ? "Garage" : null,
+      status: status || "APPROVED",
+      at: nowISO(),
+    };
+  }
+
+  /* Shared guards for every application point. Returns an error string or null. */
+  function validateDiscountRule(rule, base, existing, method, ignoreLevel) {
+    if (!rule || !rule.active) return "That discount is not active.";
+    if (rule.expiresAt && new Date(rule.expiresAt) < new Date())
+      return "That discount has expired.";
+    if (rule.maxUses > 0 && (rule.used || 0) >= rule.maxUses)
+      return "That discount has reached its usage limit.";
+    if (rule.minSubtotal > 0 && (base || 0) < rule.minSubtotal)
+      return `This discount needs a subtotal of at least ${money(rule.minSubtotal)}.`;
+    if (
+      rule.level === "PAYMENT" &&
+      rule.methods &&
+      rule.methods.length &&
+      !rule.methods.includes(method)
+    )
+      return `This discount only applies to ${rule.methods
+        .join(", ")
+        .replace(/_/g, " ")
+        .toLowerCase()}.`;
+    const list = (existing || []).filter(
+      (d) =>
+        (d.status === "APPROVED" || d.status === "PENDING") &&
+        (d.level || "DOCUMENT") === (rule.level || "DOCUMENT") &&
+        (!ignoreLevel || (d.level || "DOCUMENT") !== ignoreLevel),
+    );
+    if (rule.stackable === false && list.length)
+      return "This discount cannot be combined with another discount.";
+    if (list.some((d) => d.stackable === false))
+      return "An existing discount cannot be combined with another.";
+    return null;
+  }
+
+  const discountNeedsApproval = (rule, base) =>
+    !!rule.requiresApproval ||
+    (rule.approvalThreshold > 0 &&
+      discountValue(rule, base) >= rule.approvalThreshold);
+
+  /* Per-line maths. Returns gross (qty x list price), the line discount,
+     taxable net and tax. A price override is treated as a discount too. */
   function lineMath(line) {
     const gross = Math.round((line.qty || 0) * (line.unitPrice || 0));
-    if (!line.taxId) return { gross, net: gross, tax: 0 };
+    const discount = lineDiscountAmount(line);
+    const taxable = Math.max(0, gross - discount);
+    if (!line.taxId)
+      return { gross, discount, net: taxable, tax: 0 };
 
     if (line.taxKind === "PERCENT") {
       const rate = (line.taxValue || 0) / 10000;
       if (line.taxInclusive) {
-        const net = Math.round(gross / (1 + rate)); // tax is already inside the price
-        return { gross, net, tax: gross - net };
+        const net = Math.round(taxable / (1 + rate)); // tax is already inside the price
+        return { gross, discount, net, tax: taxable - net };
       }
-      return { gross, net: gross, tax: Math.round(gross * rate) };
+      return { gross, discount, net: taxable, tax: Math.round(taxable * rate) };
     }
     // FIXED: charged per unit, added on top
     return {
       gross,
-      net: gross,
+      discount,
+      net: taxable,
       tax: Math.round((line.taxValue || 0) * (line.qty || 0)),
     };
   }
 
-  /* One function used by BOTH quotes and invoices. */
-  function docTotals(lines) {
+  /* One function used by BOTH quotes and invoices.
+     Document discounts reduce the taxable subtotal; percent taxes are
+     re-derived from the discounted base, fixed taxes stay per-unit. */
+  function docTotals(lines, discounts) {
     let subtotal = 0;
     let taxTotal = 0;
+    let lineDiscountTotal = 0;
     const map = new Map();
 
     (lines || []).forEach((line) => {
       const m = lineMath(line);
       subtotal += m.net;
       taxTotal += m.tax;
+      lineDiscountTotal += m.discount;
       if (line.taxId) {
         if (!map.has(line.taxId)) {
           map.set(line.taxId, {
@@ -345,17 +475,54 @@
       }
     });
 
+    const discountRows = [];
+    let discountTotal = 0;
+    (discounts || []).forEach((d) => {
+      const remaining = Math.max(0, subtotal - discountTotal);
+      const amount =
+        d.type === "PERCENT"
+          ? Math.round((remaining * (d.value || 0)) / 10000)
+          : Math.round(d.value || 0);
+      const capped =
+        d.cap > 0 ? Math.min(amount, d.cap) : amount;
+      const applied = Math.max(0, Math.min(capped, remaining));
+      if (d.status === "APPROVED") discountTotal += applied;
+      discountRows.push(Object.assign({}, d, { amount: applied }));
+    });
+
+    const taxableSubtotal = Math.max(0, subtotal - discountTotal);
+    const ratio = subtotal > 0 ? taxableSubtotal / subtotal : 0;
+    let adjustedTaxTotal = 0;
+    const adjustedTaxes = [...map.values()].map((t) => {
+      if (t.kind === "FIXED") {
+        adjustedTaxTotal += t.amount;
+        return t;
+      }
+      const amt = Math.round(t.amount * ratio);
+      adjustedTaxTotal += amt;
+      return Object.assign({}, t, {
+        amount: amt,
+        base: Math.round(t.base * ratio),
+      });
+    });
+
     return {
-      subtotal,
-      taxTotal,
-      total: subtotal + taxTotal,
-      taxes: [...map.values()],
+      subtotal, // after line discounts, before document discounts
+      lineDiscountTotal,
+      discountTotal,
+      discounts: discountRows,
+      taxableSubtotal,
+      taxTotal: adjustedTaxTotal,
+      total: taxableSubtotal + adjustedTaxTotal,
+      taxes: adjustedTaxes,
     };
   }
 
-  const quoteTotals = (q) => docTotals(q.items);
-  const lineTotal = (line) =>
-    Math.round((line.qty || 0) * (line.unitPrice || 0));
+  const quoteTotals = (q) => docTotals(q.items, q.discounts);
+  const lineTotal = (line) => {
+    const m = lineMath(line);
+    return Math.max(0, m.gross - m.discount);
+  };
 
   function depositFor(q) {
     const total = quoteTotals(q).total;
@@ -363,6 +530,16 @@
       return Math.round((total * (q.depositValue || 0)) / 100);
     if (q.depositType === "FLAT")
       return Math.round((q.depositValue || 0) * 100);
+    return 0;
+  }
+
+  /* Recompute a deposit after an invoice is reissued at a lower total. */
+  function depositForInvoice(inv) {
+    const total = inv.total || 0;
+    if (inv.depositType === "PERCENT")
+      return Math.min(total, Math.round((total * (inv.depositValue || 0)) / 100));
+    if (inv.depositType === "FLAT")
+      return Math.min(total, Math.round((inv.depositValue || 0) * 100));
     return 0;
   }
 
@@ -411,8 +588,11 @@
      A VOID document is frozen: it keeps the figures it had when voided.
   */
   function syncInvoice(inv) {
-    const t = docTotals(inv.lines);
+    const t = docTotals(inv.lines, inv.discounts);
     inv.subtotal = t.subtotal;
+    inv.lineDiscountTotal = t.lineDiscountTotal;
+    inv.discountTotal = t.discountTotal;
+    inv.taxableSubtotal = t.taxableSubtotal;
     inv.taxTotal = t.taxTotal;
     inv.taxes = t.taxes;
     inv.total = t.total;
@@ -457,6 +637,295 @@
     return inv;
   }
 
+  /*
+     Reissue an unpaid invoice with an extra discount. This is the only way a
+     discount can land on a document that has already been issued: the old
+     version is voided, the replacement carries the same lines, payments and
+     a new discount row. Tax is recalculated by syncInvoice().
+  */
+  function reissueInvoiceWithDiscount(inv, discount, reason) {
+    const next = Object.assign({}, inv, {
+      id: uid("inv"),
+      no: "INV-" + counters.inv++,
+      seq: (inv.seq || 1) + 1,
+      supersedes: inv.id,
+      supersededBy: null,
+      voidedAt: null,
+      voidReason: null,
+      paymentId: null,
+      carriedPaid: inv.carriedPaid || 0,
+      discounts: (inv.discounts || [])
+        .map((d) => Object.assign({}, d))
+        .concat(discount),
+      lines: (inv.lines || []).map((l) =>
+        Object.assign({}, l, { id: uid("ln") }),
+      ),
+      issuedAt: nowISO(),
+      amountPaid: 0,
+      refunded: 0,
+      balance: 0,
+      vehicleHold: false,
+      status: "UNPAID",
+    });
+    S.invoices.push(next);
+
+    /* Carry every payment and receipt already taken on the old version.
+       A discount can land after a partial payment; the money must follow the
+       live document, otherwise the replacement looks unpaid and the balance
+       would be counted twice. */
+    S.payments
+      .filter((p) => p.invoiceId === inv.id)
+      .forEach((p) => {
+        p.invoiceId = next.id;
+        p.reassignedFromInvoiceId = inv.id;
+      });
+    S.receipts
+      .filter((r) => r.invoiceId === inv.id)
+      .forEach((r) => {
+        r.invoiceId = next.id;
+      });
+
+    syncInvoice(next);
+    next.depositRequired = depositForInvoice(next);
+
+    inv.status = "VOID";
+    inv.voidedAt = nowISO();
+    inv.voidReason = reason;
+    inv.supersededBy = next.id;
+
+    log(
+      inv.jobId,
+      null,
+      "System",
+      "INVOICE_VOIDED",
+      `${inv.no} voided — replaced by ${next.no} (${reason}).`,
+      inv.total,
+      null,
+    );
+    log(
+      inv.jobId,
+      null,
+      "System",
+      "DISCOUNT_APPLIED",
+      `${next.no} issued with ${discount.code} ${discountLabel(discount)}. Total ${money(inv.total)} → ${money(next.total)}.`,
+      inv.total,
+      next.total,
+    );
+    return next;
+  }
+
+  /* Preview a payment-level discount for the payment modal. amountCents is the
+     part of the balance being paid now, not necessarily the whole invoice.
+     The discount is calculated on that payment's net share; the invoice is then
+     reissued with a fixed settlement discount so tax follows the discounted
+     price. */
+  function previewPaymentDiscountForRule(inv, rule, amountCents) {
+    if (!inv || !rule || rule.level !== "PAYMENT") return null;
+    const requested =
+      amountCents === undefined || amountCents === null
+        ? inv.balance
+        : Math.round(amountCents);
+    const payAmount = Math.max(0, Math.min(requested, inv.balance || 0));
+    if (!payAmount || !inv.total || inv.total <= 0) return null;
+
+    const netRatio = (inv.taxableSubtotal || 0) / inv.total;
+    const netShare = Math.max(1, Math.round(payAmount * netRatio));
+    const status = discountNeedsApproval(rule, netShare)
+      ? "PENDING"
+      : "APPROVED";
+    const d = makeAppliedDiscount(rule, netShare, "", status);
+    d.level = "PAYMENT";
+    /* The rule may be PERCENT; the applied payment discount is a fixed amount
+       on this payment's net share. That keeps the document's tax maths exact
+       and makes repeated partial payments additive. */
+    d.type = "FIXED";
+    d.value = d.amount;
+    d.base = netShare;
+    d.paymentPortion = payAmount;
+    if (!d.amount || d.amount <= 0) return null;
+
+    const t = docTotals(inv.lines, (inv.discounts || []).concat(d));
+    const afterDiscount = Math.max(
+      0,
+      t.total -
+        (inv.carriedPaid || 0) -
+        invoicePaid(inv.id) -
+        (inv.refunded || 0),
+    );
+    const cashDue = Math.min(payAmount, afterDiscount);
+    return {
+      discountAmount: Math.max(0, (inv.total || 0) - t.total),
+      discountBase: d.amount,
+      total: t.total,
+      balance: afterDiscount,
+      cashDue,
+      balanceAfter: Math.max(0, afterDiscount - cashDue),
+      base: netShare,
+      needsApproval: status === "PENDING",
+      rule: d,
+    };
+  }
+
+  function previewPaymentDiscount(invoiceId, ruleId, amountCents) {
+    const inv = sel.invoice(invoiceId);
+    const rule = discountById(ruleId);
+    return previewPaymentDiscountForRule(inv, rule, amountCents);
+  }
+
+  /*
+     Best price for a quote if settled by a given method, without touching it.
+     Display-only: shows the cash / bKash price next to the normal total.
+  */
+  function quotePaymentPreview(q, method) {
+    if (!q) return null;
+    const before = docTotals(q.items, q.discounts);
+    let best = null;
+    activeDiscounts()
+      .filter((d) => d.level === "PAYMENT")
+      .forEach((rule) => {
+        if (
+          rule.methods &&
+          rule.methods.length &&
+          !rule.methods.includes(method)
+        )
+          return;
+        if (discountNeedsApproval(rule, before.taxableSubtotal)) return;
+        if (
+          validateDiscountRule(rule, before.subtotal, q.discounts, method)
+        )
+          return;
+        const applied = makeAppliedDiscount(
+          rule,
+          before.taxableSubtotal,
+          "",
+          "APPROVED",
+        );
+        applied.level = "PAYMENT";
+        const after = docTotals(
+          q.items,
+          (q.discounts || []).concat(applied),
+        );
+        const saving = before.total - after.total;
+        if (saving <= 0) return;
+        if (!best || saving > best.saving)
+          best = { total: after.total, saving, rule: applied, method };
+      });
+    return best;
+  }
+
+  function quoteCashPreview(q) {
+    return quotePaymentPreview(q, "CASH");
+  }
+
+  /*
+     CASHBACK
+     A campaign earns a percentage of successful payments. The ledger is the
+     source of truth: EARN adds, REDEEM subtracts, REVERSAL claws back a refund.
+     Cashback is redeemed as a payment tender, never as a discount — it reduces
+     the amount owed without changing the invoice's tax.
+  */
+  const sameEmail = (a, b) =>
+    String(a || "").trim().toLowerCase() ===
+    String(b || "").trim().toLowerCase();
+
+  const cashbackRuleFor = (email, method) => {
+    const now = Date.now();
+    return (
+      S.cashbackRules
+        .filter((r) => r.active)
+        .filter((r) => !r.expiresAt || new Date(r.expiresAt).getTime() > now)
+        .filter((r) => !r.customerEmail || sameEmail(r.customerEmail, email))
+        .filter(
+          (r) =>
+            !r.methods ||
+            !r.methods.length ||
+            r.methods.indexOf(method) !== -1,
+        )
+        .sort((a, b) => {
+          const aSpecific = a.customerEmail ? 1 : 0;
+          const bSpecific = b.customerEmail ? 1 : 0;
+          if (aSpecific !== bSpecific) return bSpecific - aSpecific;
+          return (b.priority || 100) - (a.priority || 100);
+        })[0] || null
+    );
+  };
+
+  const cashbackFor = (amount, rule) => {
+    if (!rule || !amount || amount <= 0) return 0;
+    const earned = Math.round((amount * (rule.rate || 0)) / 10000);
+    return rule.maxEarnPerPayment
+      ? Math.min(earned, rule.maxEarnPerPayment)
+      : earned;
+  };
+
+  const cashbackBalance = (email) => {
+    if (!email) return 0;
+    const now = Date.now();
+    let balance = 0;
+    S.cashbackLedger
+      .filter((e) => sameEmail(e.customerEmail, email))
+      .forEach((e) => {
+        if (e.type === "EARN") {
+          if (!e.expiresAt || new Date(e.expiresAt).getTime() > now)
+            balance += e.amount;
+        } else if (e.type === "REDEEM" || e.type === "REVERSAL") {
+          balance -= e.amount;
+        }
+      });
+    return Math.max(0, balance);
+  };
+
+  const cashbackSummary = (email) => {
+    const entries = S.cashbackLedger.filter((e) =>
+      sameEmail(e.customerEmail, email),
+    );
+    const sum = (type) =>
+      entries
+        .filter((e) => e.type === type)
+        .reduce((s, e) => s + (e.amount || 0), 0);
+    const now = Date.now();
+    const soon = now + 30 * 24 * 60 * 60 * 1000;
+    const expiring = entries
+      .filter(
+        (e) =>
+          e.type === "EARN" &&
+          e.expiresAt &&
+          new Date(e.expiresAt).getTime() > now &&
+          new Date(e.expiresAt).getTime() <= soon,
+      )
+      .reduce((s, e) => s + e.amount, 0);
+    return {
+      earned: sum("EARN"),
+      redeemed: sum("REDEEM"),
+      reversed: sum("REVERSAL"),
+      available: cashbackBalance(email),
+      expiring,
+    };
+  };
+
+  const cashbackLedgerFor = (email) =>
+    S.cashbackLedger
+      .filter((e) => sameEmail(e.customerEmail, email))
+      .sort((a, b) => new Date(b.at) - new Date(a.at));
+
+  const cashbackCustomers = () => {
+    const seen = new Set();
+    const out = [];
+    S.jobs.forEach((job) => {
+      const email = job.customerEmail;
+      const key = String(email || "").trim().toLowerCase();
+      if (!email || seen.has(key)) return;
+      seen.add(key);
+      out.push(
+        Object.assign(
+          { email, name: job.customerName, jobs: 1 },
+          cashbackSummary(email),
+        ),
+      );
+    });
+    return out;
+  };
+
   /* =========================================================
      AUDIT LOG
      ========================================================= */
@@ -497,6 +966,7 @@
       taxKind: i.taxKind,
       taxValue: i.taxValue,
       taxInclusive: i.taxInclusive,
+      discount: i.discount ? Object.assign({}, i.discount) : null,
       isAddon: !!isAddon,
     }));
   }
@@ -549,6 +1019,9 @@
     S.cancellations = [];
     S.storage = [];
     S.timeline = [];
+    S.discounts = [];
+    S.cashbackRules = [];
+    S.cashbackLedger = [];
     counters = {
       inv: 5004,
       pro: 8004,
@@ -654,6 +1127,190 @@
         effectiveTo: "2023-12-31T00:00:00.000Z",
         active: false,
         supersededBy: "tax_vat_std",
+      },
+    ];
+
+    /* ---------- discount rules ---------- */
+    S.discounts = [
+      {
+        id: "dsc_cash10",
+        code: "CASH-10",
+        name: "Cash settlement discount",
+        level: "PAYMENT",
+        type: "PERCENT",
+        value: 1000, // 10.00%
+        reason: "CASH_SETTLEMENT",
+        methods: ["CASH"],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: false,
+        priority: 10,
+        requiresApproval: false,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+      {
+        id: "dsc_bkash1",
+        code: "BKASH-1",
+        name: "bKash settlement discount",
+        level: "PAYMENT",
+        type: "PERCENT",
+        value: 100, // 1.00%
+        reason: "CASH_SETTLEMENT",
+        methods: ["BKASH"],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: false,
+        priority: 12,
+        requiresApproval: false,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+      {
+        id: "dsc_goodwill",
+        code: "GOODWILL",
+        name: "Goodwill adjustment",
+        level: "DOCUMENT",
+        type: "PERCENT",
+        value: 1000, // 10.00%
+        reason: "GOODWILL",
+        methods: [],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: false,
+        priority: 20,
+        requiresApproval: true,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+      {
+        id: "dsc_negotiated",
+        code: "NEGOTIATED",
+        name: "Negotiated reduction",
+        level: "DOCUMENT",
+        type: "PERCENT",
+        value: 500, // 5.00%
+        reason: "NEGOTIATION",
+        methods: [],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: true,
+        priority: 30,
+        requiresApproval: false,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+      {
+        id: "dsc_loyalty",
+        code: "LOYALTY-5",
+        name: "Returning customer",
+        level: "DOCUMENT",
+        type: "PERCENT",
+        value: 500, // 5.00%
+        reason: "LOYALTY",
+        methods: [],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: true,
+        priority: 40,
+        requiresApproval: false,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+      {
+        id: "dsc_line5",
+        code: "LINE-5",
+        name: "Line discount 5%",
+        level: "LINE",
+        type: "PERCENT",
+        value: 500, // 5.00%
+        reason: "NEGOTIATION",
+        methods: [],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: true,
+        priority: 50,
+        requiresApproval: false,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+      {
+        id: "dsc_pricematch",
+        code: "PRICE-MATCH",
+        name: "Price match",
+        level: "LINE",
+        type: "PRICE_OVERRIDE",
+        value: 0, // set per application: the new unit price
+        reason: "NEGOTIATION",
+        methods: [],
+        minSubtotal: 0,
+        cap: 0,
+        expiresAt: null,
+        maxUses: 0,
+        used: 0,
+        stackable: true,
+        priority: 60,
+        requiresApproval: false,
+        approvalThreshold: 0,
+        active: true,
+        effectiveFrom: FROM,
+        effectiveTo: null,
+        supersededBy: null,
+      },
+    ];
+
+    /* ---------- cashback campaigns ----------
+       rate is basis points; methods [] means every payment method.
+       customerEmail null means every customer. earnExpiryMonths 0 = never. */
+    S.cashbackRules = [
+      {
+        id: "cb_loyalty2",
+        name: "Loyalty cashback 2%",
+        rate: 200, // 2.00% of amount paid
+        methods: [],
+        customerEmail: null,
+        earnExpiryMonths: 0,
+        maxEarnPerPayment: 0,
+        expiresAt: null,
+        priority: 100,
+        active: true,
+        createdAt: FROM,
       },
     ];
 
@@ -867,6 +1524,23 @@
       null,
       quoteTotals(q1).total,
     );
+
+    /* A pending goodwill discount demonstrates the approval workflow. */
+    q1.discounts = [];
+    const goodwillRule = S.discounts.find((d) => d.code === "GOODWILL");
+    if (goodwillRule) {
+      q1.discounts.push(
+        Object.assign(
+          makeAppliedDiscount(
+            goodwillRule,
+            quoteTotals(q1).subtotal,
+            "Customer reported a squeal after the first test drive — goodwill requested.",
+            "PENDING",
+          ),
+          { id: "dsc_seed_goodwill", at: addDays(t, -1) },
+        ),
+      );
+    }
 
     /* ---------- JOB 2 — customer RFQ awaiting garage ---------- */
     S.jobs.push({
@@ -1445,6 +2119,537 @@
       refresh();
     },
 
+    /* ---------- discounts ---------- */
+    /*
+       One application point for a whole quote. The rule is snapshotted; a
+       discount that needs approval is stored PENDING and excluded from totals
+       until it is approved.
+    */
+    applyQuoteDiscount(quoteId, ruleId, note) {
+      const q = sel.quote(quoteId);
+      const rule = discountById(ruleId);
+      if (!q || !rule) return;
+      if (rule.level !== "DOCUMENT") {
+        toast("That rule is not a document discount.", "warn");
+        return;
+      }
+      if (
+        ![
+          "DRAFT",
+          "PENDING_GARAGE_APPROVAL",
+          "PENDING_CUSTOMER_APPROVAL",
+        ].includes(q.status)
+      ) {
+        toast("Apply discounts before the quote is accepted.", "warn");
+        return;
+      }
+      q.discounts = q.discounts || [];
+      if (
+        q.discounts.some(
+          (d) => d.ruleId === rule.id && d.status !== "REJECTED",
+        )
+      ) {
+        toast("That discount is already on this quote.", "warn");
+        return;
+      }
+      const before = quoteTotals(q);
+      const err = validateDiscountRule(rule, before.subtotal, q.discounts);
+      if (err) {
+        toast(err, "warn");
+        return;
+      }
+      const status = discountNeedsApproval(rule, before.taxableSubtotal)
+        ? "PENDING"
+        : "APPROVED";
+      const d = makeAppliedDiscount(
+        rule,
+        before.taxableSubtotal,
+        note,
+        status,
+      );
+      q.discounts.push(d);
+      if (status === "APPROVED") rule.used = (rule.used || 0) + 1;
+      log(
+        q.jobId,
+        q.id,
+        "Garage",
+        "DISCOUNT_APPLIED",
+        `${d.code} ${discountLabel(d)} ${
+          status === "PENDING" ? "requested (pending approval)" : "applied"
+        } on ${q.no}.${d.note ? " " + d.note : ""}`,
+        before.total,
+        quoteTotals(q).total,
+      );
+      toast(
+        status === "PENDING"
+          ? "Discount applied — pending approval."
+          : "Discount applied.",
+        "ok",
+      );
+      refresh();
+    },
+
+    removeQuoteDiscount(quoteId, discountId) {
+      const q = sel.quote(quoteId);
+      if (!q) return;
+      if (
+        ![
+          "DRAFT",
+          "PENDING_GARAGE_APPROVAL",
+          "PENDING_CUSTOMER_APPROVAL",
+        ].includes(q.status)
+      ) {
+        toast("This quote is locked — discounts can no longer be changed.", "warn");
+        return;
+      }
+      const d = (q.discounts || []).find((x) => x.id === discountId);
+      if (!d) return;
+      q.discounts = (q.discounts || []).filter((x) => x.id !== discountId);
+      if (d.status === "APPROVED") {
+        const rule = discountById(d.ruleId);
+        if (rule && rule.used > 0) rule.used -= 1;
+      }
+      log(
+        q.jobId,
+        q.id,
+        "Garage",
+        "DISCOUNT_REMOVED",
+        `${d.code} removed from ${q.no}.`,
+        null,
+        quoteTotals(q).total,
+      );
+      toast("Discount removed.", "warn");
+      refresh();
+    },
+
+    approveQuoteDiscount(quoteId, discountId, approve) {
+      const q = sel.quote(quoteId);
+      if (!q) return;
+      if (
+        ![
+          "DRAFT",
+          "PENDING_GARAGE_APPROVAL",
+          "PENDING_CUSTOMER_APPROVAL",
+        ].includes(q.status)
+      ) {
+        toast(
+          "This quote is locked — approve discounts before it is invoiced.",
+          "warn",
+        );
+        return;
+      }
+      let d = (q.discounts || []).find((x) => x.id === discountId);
+      if (!d) {
+        const line = q.items.find(
+          (i) => i.discount && i.discount.id === discountId,
+        );
+        if (line) d = line.discount;
+      }
+      if (!d || d.status !== "PENDING") return;
+      d.status = approve ? "APPROVED" : "REJECTED";
+      d.approvedBy = "Garage";
+      d.approvedAt = nowISO();
+      if (approve) {
+        const rule = discountById(d.ruleId);
+        if (rule) rule.used = (rule.used || 0) + 1;
+      }
+      log(
+        q.jobId,
+        q.id,
+        "Garage",
+        approve ? "DISCOUNT_APPROVED" : "DISCOUNT_REJECTED",
+        `${d.code} ${approve ? "approved" : "rejected"} on ${q.no}.`,
+        null,
+        quoteTotals(q).total,
+      );
+      toast(
+        approve ? "Discount approved." : "Discount rejected.",
+        approve ? "ok" : "warn",
+      );
+      refresh();
+    },
+
+    /* A discount on one line. Price override stores the new unit price. */
+    applyLineDiscount(quoteId, itemId, ruleId, note, newPrice) {
+      const q = sel.quote(quoteId);
+      const item = q && q.items.find((i) => i.id === itemId);
+      const rule = discountById(ruleId);
+      if (!q || !item || !rule) return;
+      if (rule.level !== "LINE") {
+        toast("That rule is not a line discount.", "warn");
+        return;
+      }
+      if (
+        ![
+          "DRAFT",
+          "PENDING_GARAGE_APPROVAL",
+          "PENDING_CUSTOMER_APPROVAL",
+        ].includes(q.status)
+      ) {
+        toast("Apply discounts before the quote is accepted.", "warn");
+        return;
+      }
+      const gross = Math.round((item.qty || 0) * (item.unitPrice || 0));
+      const err = validateDiscountRule(rule, gross, []);
+      if (err) {
+        toast(err, "warn");
+        return;
+      }
+      let d;
+      if (rule.type === "PRICE_OVERRIDE") {
+        const price = Math.round(Number(newPrice) * 100);
+        if (!price || price >= item.unitPrice) {
+          toast("Enter a lower unit price for a price match.", "warn");
+          return;
+        }
+        const status = discountNeedsApproval(rule, gross)
+          ? "PENDING"
+          : "APPROVED";
+        d = makeAppliedDiscount(rule, gross, note, status);
+        d.type = "PRICE_OVERRIDE";
+        d.value = price;
+        d.amount = Math.max(0, (item.unitPrice - price) * (item.qty || 0));
+        if (status === "APPROVED") rule.used = (rule.used || 0) + 1;
+      } else {
+        const status = discountNeedsApproval(rule, gross)
+          ? "PENDING"
+          : "APPROVED";
+        d = makeAppliedDiscount(rule, gross, note, status);
+        if (status === "APPROVED") rule.used = (rule.used || 0) + 1;
+      }
+      item.discount = d;
+      log(
+        q.jobId,
+        q.id,
+        "Garage",
+        "DISCOUNT_APPLIED",
+        `${d.code} on "${item.description}" — ${money(lineDiscountAmount(item))}${
+          d.status === "PENDING" ? " (pending approval)" : ""
+        }.`,
+        gross,
+        lineTotal(item),
+      );
+      toast(
+        d.status === "PENDING"
+          ? "Line discount applied — pending approval."
+          : "Line discount applied.",
+        "ok",
+      );
+      refresh();
+    },
+
+    removeLineDiscount(quoteId, itemId) {
+      const q = sel.quote(quoteId);
+      const item = q && q.items.find((i) => i.id === itemId);
+      if (!q || !item || !item.discount) return;
+      if (
+        ![
+          "DRAFT",
+          "PENDING_GARAGE_APPROVAL",
+          "PENDING_CUSTOMER_APPROVAL",
+        ].includes(q.status)
+      ) {
+        toast("This quote is locked — discounts can no longer be changed.", "warn");
+        return;
+      }
+      const d = item.discount;
+      item.discount = null;
+      if (d.status === "APPROVED") {
+        const rule = discountById(d.ruleId);
+        if (rule && rule.used > 0) rule.used -= 1;
+      }
+      log(
+        q.jobId,
+        q.id,
+        "Garage",
+        "DISCOUNT_REMOVED",
+        `${d.code} removed from "${item.description}".`,
+        null,
+        lineTotal(item),
+      );
+      toast("Line discount removed.", "warn");
+      refresh();
+    },
+
+    /*
+       A discount on an issued invoice. The document is reissued: the old version
+       is voided and the replacement carries the discount. Earlier payments and
+       receipts are carried forward, so this also works after a partial payment.
+       If the discount would reduce the total below what has already been paid,
+       the garage must use a credit note or refund instead.
+    */
+    applyInvoiceDiscount(invoiceId, ruleId, note) {
+      const inv = sel.invoice(invoiceId);
+      const rule = discountById(ruleId);
+      if (!inv || !rule) return;
+      if (inv.kind !== "TAX_INVOICE" || inv.status === "VOID") {
+        toast("Only a live tax invoice can take a discount.", "warn");
+        return;
+      }
+      if (rule.level !== "DOCUMENT") {
+        toast("That rule is not a document discount.", "warn");
+        return;
+      }
+      if (discountNeedsApproval(rule, inv.taxableSubtotal)) {
+        toast(
+          "This discount needs approval before it can be applied to an issued invoice.",
+          "warn",
+        );
+        return;
+      }
+      if (
+        (inv.discounts || []).some(
+          (d) => d.ruleId === rule.id && d.status !== "REJECTED",
+        )
+      ) {
+        toast("That discount is already on this invoice.", "warn");
+        return;
+      }
+      const err = validateDiscountRule(rule, inv.subtotal, inv.discounts);
+      if (err) {
+        toast(err, "warn");
+        return;
+      }
+      const d = makeAppliedDiscount(
+        rule,
+        inv.taxableSubtotal,
+        note,
+        "APPROVED",
+      );
+      const prospective = docTotals(
+        inv.lines,
+        (inv.discounts || []).concat(d),
+      );
+      if (prospective.total < (inv.amountPaid || 0)) {
+        toast(
+          "That discount would reduce the total below the amount already paid — use a credit note or refund.",
+          "warn",
+        );
+        return;
+      }
+      const next = reissueInvoiceWithDiscount(
+        inv,
+        d,
+        "Discount applied — replaced by a discounted invoice.",
+      );
+      rule.used = (rule.used || 0) + 1;
+      toast(`${d.code} applied — ${next.no} issued, ${inv.no} voided.`, "ok");
+      refresh();
+    },
+
+    /* ---------- discount catalog ---------- */
+    saveDiscount(payload) {
+      const value = Math.round((Number(payload.value) || 0) * 100);
+      const clean = {
+        code: (payload.code || "").trim().toUpperCase(),
+        name: (payload.name || "").trim(),
+        level: payload.level || "DOCUMENT",
+        type: payload.type || "PERCENT",
+        value,
+        reason: payload.reason || "OTHER",
+        methods:
+          payload.level === "PAYMENT" ? payload.methods || [] : [],
+        minSubtotal: Math.round((Number(payload.minSubtotal) || 0) * 100),
+        cap: Math.round((Number(payload.cap) || 0) * 100),
+        expiresAt: payload.expiresAt
+          ? new Date(payload.expiresAt + "T23:59:59").toISOString()
+          : null,
+        maxUses: Math.max(0, Number(payload.maxUses) || 0),
+        stackable: !!payload.stackable,
+        priority: Number(payload.priority) || 100,
+        requiresApproval: !!payload.requiresApproval,
+        approvalThreshold: Math.round(
+          (Number(payload.approvalThreshold) || 0) * 100,
+        ),
+      };
+      if (!clean.code) {
+        toast("A discount code is required.", "warn");
+        return;
+      }
+      if (!clean.name) {
+        toast("A discount name is required.", "warn");
+        return;
+      }
+      if (clean.type === "PRICE_OVERRIDE" && clean.level !== "LINE") {
+        toast("Price override is only available on line discounts.", "warn");
+        return;
+      }
+      if (clean.type !== "PRICE_OVERRIDE" && clean.value <= 0) {
+        toast("Enter a discount value greater than zero.", "warn");
+        return;
+      }
+      if (clean.type === "PERCENT" && clean.value > 10000) {
+        toast("A percentage discount cannot exceed 100%.", "warn");
+        return;
+      }
+      if (
+        S.discounts.some(
+          (d) =>
+            d.active &&
+            d.code === clean.code &&
+            (!payload.id || d.id !== payload.id),
+        )
+      ) {
+        toast("That discount code is already active.", "warn");
+        return;
+      }
+
+      if (payload.id) {
+        const old = discountById(payload.id);
+        if (!old) return;
+        const newId = uid("dsc");
+        old.active = false;
+        old.effectiveTo = nowISO();
+        old.supersededBy = newId;
+        S.discounts.push(
+          Object.assign(
+            {
+              id: newId,
+              used: 0,
+              active: true,
+              effectiveFrom: nowISO(),
+              effectiveTo: null,
+              supersededBy: null,
+            },
+            clean,
+            { code: old.code },
+          ),
+        );
+        log(
+          S.jobId,
+          null,
+          "Garage",
+          "DISCOUNT_VERSION",
+          `${old.code} updated — the old rule stays on documents already issued.`,
+          null,
+          null,
+        );
+        toast(
+          `${old.code} updated — existing documents keep the old rule.`,
+          "ok",
+        );
+      } else {
+        S.discounts.push(
+          Object.assign(
+            {
+              id: uid("dsc"),
+              used: 0,
+              active: true,
+              effectiveFrom: nowISO(),
+              effectiveTo: null,
+              supersededBy: null,
+            },
+            clean,
+          ),
+        );
+        log(
+          S.jobId,
+          null,
+          "Garage",
+          "DISCOUNT_CREATED",
+          `Discount ${clean.code} created.`,
+          null,
+          null,
+        );
+        toast(`Discount ${clean.code} created.`, "ok");
+      }
+      refresh();
+    },
+
+    deactivateDiscount(discountId) {
+      const d = discountById(discountId);
+      if (!d) return;
+      d.active = false;
+      d.effectiveTo = nowISO();
+      log(
+        S.jobId,
+        null,
+        "Garage",
+        "DISCOUNT_DEACTIVATED",
+        `Discount ${d.code} deactivated — not offered on new documents.`,
+        null,
+        null,
+      );
+      toast(`Discount ${d.code} deactivated.`, "ok");
+      refresh();
+    },
+
+    /* ---------- cashback campaigns ---------- */
+    saveCashbackRule(payload) {
+      const rate = Math.round((Number(payload.rate) || 0) * 100);
+      const name = (payload.name || "").trim();
+      if (!name) {
+        toast("Give the cashback campaign a name.", "warn");
+        return;
+      }
+      if (rate <= 0 || rate > 10000) {
+        toast("Cashback rate must be between 0.01% and 100%.", "warn");
+        return;
+      }
+      const clean = {
+        name,
+        rate,
+        methods: payload.methods || [],
+        customerEmail: (payload.customerEmail || "").trim() || null,
+        earnExpiryMonths: Math.max(0, Number(payload.earnExpiryMonths) || 0),
+        maxEarnPerPayment: Math.round(
+          (Number(payload.maxEarnPerPayment) || 0) * 100,
+        ),
+        expiresAt: payload.expiresAt
+          ? new Date(payload.expiresAt + "T23:59:59").toISOString()
+          : null,
+        priority: Number(payload.priority) || 100,
+        active: true,
+      };
+      if (payload.id) {
+        const rule = S.cashbackRules.find((r) => r.id === payload.id);
+        if (!rule) return;
+        Object.assign(rule, clean);
+        log(
+          S.jobId,
+          null,
+          "Garage",
+          "CASHBACK_RULE",
+          `Cashback campaign ${name} updated — ${(rate / 100).toFixed(2)}% on ${(clean.methods.length ? clean.methods.join(", ") : "every method")}${clean.customerEmail ? " for " + clean.customerEmail : " for every customer"}.`,
+          null,
+          null,
+        );
+        toast(`Cashback campaign ${name} updated.`, "ok");
+      } else {
+        S.cashbackRules.push(
+          Object.assign({ id: uid("cb"), createdAt: nowISO() }, clean),
+        );
+        log(
+          S.jobId,
+          null,
+          "Garage",
+          "CASHBACK_RULE",
+          `Cashback campaign ${name} created — ${(rate / 100).toFixed(2)}% on ${(clean.methods.length ? clean.methods.join(", ") : "every method")}${clean.customerEmail ? " for " + clean.customerEmail : " for every customer"}.`,
+          null,
+          null,
+        );
+        toast(`Cashback campaign ${name} created.`, "ok");
+      }
+      refresh();
+    },
+
+    deactivateCashbackRule(ruleId) {
+      const rule = S.cashbackRules.find((r) => r.id === ruleId);
+      if (!rule) return;
+      rule.active = false;
+      log(
+        S.jobId,
+        null,
+        "Garage",
+        "CASHBACK_RULE",
+        `Cashback campaign ${rule.name} deactivated — existing cashback stays in the wallet.`,
+        null,
+        null,
+      );
+      toast(`Cashback campaign ${rule.name} deactivated.`, "ok");
+      refresh();
+    },
+
     /* ---------- accept / reject ---------- */
     acceptQuote(quoteId) {
       const q = sel.quote(quoteId);
@@ -1915,6 +3120,9 @@
         voidReason: null,
         seq: 1,
         lines: built.lines,
+        discounts: (built.base.discounts || [])
+          .filter((d) => d.status === "APPROVED")
+          .map((d) => Object.assign({}, d)),
         issuedAt: nowISO(),
         dueAt: addDays(nowISO(), 7),
         depositRequired: depositFor(built.base),
@@ -2016,6 +3224,9 @@
           seq: lastVersion ? (lastVersion.seq || 1) + 1 : 1,
           paymentId: null,
           lines: built.lines,
+          discounts: (built.base.discounts || [])
+            .filter((d) => d.status === "APPROVED")
+            .map((d) => Object.assign({}, d)),
           issuedAt: nowISO(),
           dueAt: addDays(nowISO(), 14),
           depositRequired: depositFor(built.base),
@@ -2125,6 +3336,11 @@
           carriedPaid: 0,
           carriedFromInvoiceIds: [],
           lines: linesForQuote(q),
+          discounts: isWarranty
+            ? []
+            : (q.discounts || [])
+                .filter((d) => d.status === "APPROVED")
+                .map((d) => Object.assign({}, d)),
           issuedAt: nowISO(),
           dueAt: addDays(nowISO(), 14),
           depositRequired: isWarranty ? 0 : depositFor(q),
@@ -2220,6 +3436,10 @@
 
       const versions = sel.invoiceVersions(jobId);
       const seq = versions.reduce((m, i) => Math.max(m, i.seq || 1), 0) + 1;
+      const combinedDiscountTotal = live.reduce(
+        (s, i) => s + (i.discountTotal || 0),
+        0,
+      );
 
       const combined = {
         id: uid("inv"),
@@ -2240,6 +3460,27 @@
         combinedFromInvoiceIds: live.map((i) => i.id),
         isCombined: true,
         lines,
+        discounts:
+          combinedDiscountTotal > 0
+            ? [
+                {
+                  id: uid("dsc"),
+                  ruleId: null,
+                  code: "COMBINED",
+                  name: "Combined discounts",
+                  level: "DOCUMENT",
+                  type: "FIXED",
+                  value: combinedDiscountTotal,
+                  cap: 0,
+                  reason: "OTHER",
+                  note: "Carried from " + live.map((i) => i.no).join(", "),
+                  appliedBy: "System",
+                  approvedBy: "System",
+                  status: "APPROVED",
+                  at: nowISO(),
+                },
+              ]
+            : [],
         issuedAt: nowISO(),
         dueAt: addDays(nowISO(), 14),
         depositRequired: 0,
@@ -2348,6 +3589,10 @@
 
       const versions = sel.invoiceVersions(jobId);
       const seq = versions.reduce((m, i) => Math.max(m, i.seq || 1), 0) + 1;
+      const combinedDiscountTotal = live.reduce(
+        (s, i) => s + (i.discountTotal || 0),
+        0,
+      );
 
       const combined = {
         id: uid("inv"),
@@ -2369,6 +3614,27 @@
         isCombined: true,
         consolidatedReceipts: true,
         lines,
+        discounts:
+          combinedDiscountTotal > 0
+            ? [
+                {
+                  id: uid("dsc"),
+                  ruleId: null,
+                  code: "COMBINED",
+                  name: "Combined discounts",
+                  level: "DOCUMENT",
+                  type: "FIXED",
+                  value: combinedDiscountTotal,
+                  cap: 0,
+                  reason: "OTHER",
+                  note: "Carried from " + live.map((i) => i.no).join(", "),
+                  appliedBy: "System",
+                  approvedBy: "System",
+                  status: "APPROVED",
+                  at: nowISO(),
+                },
+              ]
+            : [],
         issuedAt: nowISO(),
         dueAt: addDays(nowISO(), 14),
         depositRequired: 0,
@@ -2728,8 +3994,8 @@
     },
 
     /* ---------- payments ---------- */
-    recordPayment(invoiceId, amountCents, type, method) {
-      const inv = sel.invoice(invoiceId);
+    recordPayment(invoiceId, amountCents, type, method, discountRuleId, discountNote) {
+      let inv = sel.invoice(invoiceId);
       if (!inv || inv.kind !== "TAX_INVOICE") {
         toast("Payments can only be taken against a tax invoice.", "warn");
         return;
@@ -2741,6 +4007,79 @@
         );
         return;
       }
+      if (!Math.round(amountCents) || Math.round(amountCents) < 0) {
+        toast("Enter an amount to take.", "warn");
+        return;
+      }
+
+      const job = sel.job(inv.jobId);
+      if (!job) return;
+
+      /* A payment-method discount (cash vs card vs bKash) is a settlement
+         discount on THIS payment. The invoice is reissued with the accumulated
+         fixed settlement discounts, tax is recalculated, and every earlier
+         payment is carried onto the new version. That is what lets a customer
+         pay part on card, then take the cash discount on the balance. */
+      let paymentDiscount = null;
+      if (discountRuleId) {
+        const rule = discountById(discountRuleId);
+        if (!rule || rule.level !== "PAYMENT") {
+          toast("Choose a valid payment discount.", "warn");
+          return;
+        }
+        if (method === "CASHBACK") {
+          toast("Cashback is a tender, not a discount.", "warn");
+          return;
+        }
+        const err = validateDiscountRule(
+          rule,
+          inv.subtotal,
+          inv.discounts,
+          method,
+          "PAYMENT",
+        );
+        if (err) {
+          toast(err, "warn");
+          return;
+        }
+        const preview = previewPaymentDiscount(
+          inv.id,
+          rule.id,
+          Math.round(amountCents),
+        );
+        if (!preview) {
+          toast("That discount has no value on this payment.", "warn");
+          return;
+        }
+        if (preview.needsApproval) {
+          toast("This discount needs approval before it can be taken.", "warn");
+          return;
+        }
+        const d = preview.rule;
+        d.note = discountNote || "";
+        const before = inv.total;
+        inv = reissueInvoiceWithDiscount(
+          inv,
+          d,
+          "Payment discount applied — replaced by a discounted invoice.",
+        );
+        rule.used = (rule.used || 0) + 1;
+        paymentDiscount = {
+          code: d.code,
+          amount: preview.discountAmount,
+          base: preview.discountBase,
+          rule: d,
+        };
+        log(
+          inv.jobId,
+          null,
+          "Garage",
+          "DISCOUNT_APPLIED",
+          `${d.code} applied to a ${money(Math.round(amountCents))} payment — discount ${money(preview.discountAmount)}; total ${money(before)} → ${money(inv.total)}.${d.note ? " " + d.note : ""}`,
+          before,
+          inv.total,
+        );
+      }
 
       const amount = Math.max(
         0,
@@ -2751,18 +4090,38 @@
         return;
       }
 
-      const job = sel.job(inv.jobId);
-      const reissue = !!S.settings.reissueInvoiceOnPayment;
+      const reissue = !!S.settings.reissueInvoiceOnPayment && !paymentDiscount;
+
+      if (method === "CASHBACK") {
+        if (!job.customerEmail) {
+          toast("This customer has no cashback wallet.", "warn");
+          return;
+        }
+        const available = cashbackBalance(job.customerEmail);
+        if (!available) {
+          toast("No cashback available for this customer.", "warn");
+          return;
+        }
+        if (amount > available) {
+          toast(`Only ${money(available)} cashback is available.`, "warn");
+          return;
+        }
+      }
 
       const p = {
         id: uid("pay"),
-        invoiceId,
+        invoiceId: inv.id,
         no: "PAY-" + counters.pay++,
         amount,
-        type: type || "STANDARD",
+        type: type || (method === "CASHBACK" ? "CASHBACK" : "STANDARD"),
         method: method || "CARD",
         status: "SUCCEEDED",
         paidAt: nowISO(),
+        discountCode: paymentDiscount ? paymentDiscount.code : null,
+        discountAmount: paymentDiscount ? paymentDiscount.amount : 0,
+        discountBase: paymentDiscount ? paymentDiscount.base : 0,
+        discountRuleId: paymentDiscount ? paymentDiscount.rule.id : null,
+        cashbackRedemption: method === "CASHBACK",
       };
       S.payments.push(p);
 
@@ -2784,10 +4143,12 @@
           voidReason: null,
           seq: (inv.seq || 1) + 1,
           paymentId: p.id,
-          /* carry forward anything already received on the version being replaced,
-             otherwise the replacement would look unpaid. */
+          /* carry forward everything already received on the version being
+             replaced; its receipts are voided below, so this keeps the
+             replacement from looking unpaid. Payments are only re-pointed. */
           carriedPaid: inv.amountPaid || 0,
           lines: inv.lines.map((l) => Object.assign({}, l, { id: uid("ln") })),
+          discounts: (inv.discounts || []).map((d) => Object.assign({}, d)),
           issuedAt: nowISO(),
           dueAt: inv.dueAt,
           depositRequired: inv.depositRequired,
@@ -2918,10 +4279,67 @@
         );
       }
 
+      let cashbackEarned = 0;
+      if (method === "CASHBACK") {
+        S.cashbackLedger.push({
+          id: uid("cb"),
+          type: "REDEEM",
+          customerEmail: job.customerEmail,
+          jobId: job.id,
+          invoiceId: current.id,
+          paymentId: p.id,
+          amount,
+          at: nowISO(),
+        });
+        log(
+          job.id,
+          null,
+          "Garage",
+          "CASHBACK_REDEEMED",
+          `${money(amount)} cashback redeemed against ${current.no}.`,
+          null,
+          amount,
+        );
+      } else if (job.customerEmail) {
+        const cbRule = cashbackRuleFor(job.customerEmail, p.method);
+        cashbackEarned = cashbackFor(amount, cbRule);
+        if (cashbackEarned > 0) {
+          S.cashbackLedger.push({
+            id: uid("cb"),
+            type: "EARN",
+            customerEmail: job.customerEmail,
+            jobId: job.id,
+            invoiceId: current.id,
+            paymentId: p.id,
+            amount: cashbackEarned,
+            rate: cbRule.rate,
+            ruleId: cbRule.id,
+            ruleName: cbRule.name,
+            method: p.method,
+            at: nowISO(),
+            expiresAt:
+              cbRule.earnExpiryMonths > 0
+                ? addMonths(nowISO(), cbRule.earnExpiryMonths)
+                : null,
+          });
+          log(
+            job.id,
+            null,
+            "Garage",
+            "CASHBACK_EARNED",
+            `${money(cashbackEarned)} cashback earned on ${p.no} (${cbRule.name}).`,
+            null,
+            cashbackEarned,
+          );
+        }
+      }
+
       toast(
-        reissue
-          ? `Payment recorded — ${current.no} issued, receipt ${rc.no} emailed.`
-          : `Payment recorded — receipt ${rc.no} emailed.`,
+        method === "CASHBACK"
+          ? `Cashback redeemed — receipt ${rc.no} emailed.`
+          : reissue
+            ? `Payment recorded — ${current.no} issued, receipt ${rc.no} emailed.${cashbackEarned ? ` ${money(cashbackEarned)} cashback earned.` : ""}`
+            : `Payment recorded — receipt ${rc.no} emailed.${cashbackEarned ? ` ${money(cashbackEarned)} cashback earned.` : ""}`,
         "ok",
       );
       refresh();
@@ -2931,6 +4349,13 @@
     requestRefund(paymentId, amountCents, reason) {
       const p = sel.payment(paymentId);
       const inv = sel.invoice(p.invoiceId);
+      if (p.method === "CASHBACK") {
+        toast(
+          "Cashback redemptions cannot be refunded as cash; adjust the wallet instead.",
+          "warn",
+        );
+        return;
+      }
       const already = S.refunds
         .filter(
           (r) =>
@@ -3243,6 +4668,45 @@
     p.status =
       refundedOnPayment >= p.amount ? "REFUNDED" : "PARTIALLY_REFUNDED";
 
+    /* Claw back the cashback earned on the refunded share. The wallet may go
+       negative internally; cashbackBalance() floors the visible balance at 0. */
+    const job = sel.job(inv.jobId);
+    const earned = S.cashbackLedger
+      .filter((e) => e.paymentId === p.id && e.type === "EARN")
+      .reduce((s, e) => s + e.amount, 0);
+    const reversed = S.cashbackLedger
+      .filter((e) => e.paymentId === p.id && e.type === "REVERSAL")
+      .reduce((s, e) => s + e.amount, 0);
+    const clawback =
+      earned > reversed
+        ? Math.min(
+            earned - reversed,
+            Math.round((earned * r.amount) / Math.max(1, p.amount)),
+          )
+        : 0;
+    if (clawback > 0 && job) {
+      S.cashbackLedger.push({
+        id: uid("cb"),
+        type: "REVERSAL",
+        customerEmail: job.customerEmail,
+        jobId: job.id,
+        invoiceId: inv.id,
+        paymentId: p.id,
+        amount: clawback,
+        at: nowISO(),
+        note: `Refund ${r.id}`,
+      });
+      log(
+        job.id,
+        null,
+        "System",
+        "CASHBACK_REVERSED",
+        `${money(clawback)} cashback reversed after refunding ${p.no}.`,
+        null,
+        clawback,
+      );
+    }
+
     syncInvoice(inv);
     log(
       inv.jobId,
@@ -3270,6 +4734,7 @@
     uid,
     nowISO,
     addDays,
+    addMonths,
     quoteTotals,
     docTotals,
     lineMath,
@@ -3283,6 +4748,22 @@
     taxLabel,
     taxRateLabel,
     setLineTax,
+    discountLabel,
+    discountReasonLabel,
+    activeDiscounts,
+    discountById,
+    discountValue,
+    lineDiscountAmount,
+    previewPaymentDiscount,
+    previewPaymentDiscountForRule,
+    quoteCashPreview,
+    quotePaymentPreview,
+    cashbackRuleFor,
+    cashbackFor,
+    cashbackBalance,
+    cashbackSummary,
+    cashbackLedgerFor,
+    cashbackCustomers,
     buildLines,
     invoiceNeedsUpdate,
     invoicePaid,
